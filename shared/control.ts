@@ -16,11 +16,18 @@ export const AlertSchema = z.object({
   timestamp: z.string(),
   // hybrid: a regex candidate that the semantic check confirmed; score is that similarity.
   // structural: derived from what the turn did, such as a completion claim without a check.
-  tier: z.enum(["regex", "semantic", "hybrid", "structural"]),
+  tier: z.enum(["regex", "semantic", "hybrid", "structural", "watcher"]),
   score: z.number(),
   patterns: z.array(z.string()),
   antiPatterns: z.array(z.string()).default([]),
   excerpt: z.string(),
+  notebookContext: z
+    .object({
+      workspace_id: z.string(),
+      session_id: z.string(),
+      triggerKey: z.string(),
+    })
+    .optional(),
   supervisorDelivery: z
     .object({
       status: z.enum(["sent", "queued", "missing", "failed"]),
@@ -46,7 +53,7 @@ export const DetectionEntrySchema = z.object({
   title: z.string(),
   role: z.string().nullable(),
   turnId: z.string().nullable(),
-  stage: z.enum(["live", "turn-end", "escalation"]),
+  stage: z.enum(["live", "turn-end", "escalation", "watcher"]),
   patterns: z.array(z.string()),
   antiPatterns: z.array(z.string()).default([]),
   matched: z.string(),
@@ -168,6 +175,19 @@ export const embeddingModels = defineRpc({
   name: "embedding.models",
   input: z.object({ baseUrl: z.url() }),
   output: z.object({ models: z.array(z.string()) }),
+});
+/** Trigger an immediate Watcher audit of a workspace room. */
+export const auditRoom = defineRpc({
+  name: "room.audit",
+  input: z.object({
+    workspaceId: z.string().trim().min(1),
+    reason: z.string().trim().max(300).optional(),
+  }),
+  output: z.object({
+    triggered: z.boolean(),
+    watcherAgentId: z.string().nullable(),
+    reason: z.string(),
+  }),
 });
 export type ProfileStatus = z.output<typeof ProfileStatusSchema>;
 export type OvermindAlert = z.output<typeof AlertSchema>;

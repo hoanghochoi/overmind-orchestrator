@@ -8,7 +8,7 @@ export const NOTEBOOK_TOOLS = [
   "causal_notebook_propose_protocol",
 ] as const;
 const text = z.string().trim().min(1).max(16_000);
-export const CausalObservationSchema = z
+const storedObservationSchema = z
   .object({
     workspace_id: z.string().min(1).max(200),
     session_id: z.string().min(1).max(200),
@@ -38,11 +38,66 @@ export const CausalObservationSchema = z
     protocol_candidate: z.boolean(),
     anti_pattern: z.string().trim().min(1).max(200).optional(),
     alert_id: z.string().max(500).optional(),
+    triggerKey: z.string().trim().min(1).max(500).optional(),
   })
   .strict();
-export const CausalEntrySchema = CausalObservationSchema.extend({
+function sentences(max: number, chars: number) {
+  return z
+    .string()
+    .trim()
+    .min(1)
+    .max(chars)
+    .refine(
+      (value) => value.split(/(?<=[.!?])\s+|\n+/u).filter(Boolean).length <= max,
+      `Use at most ${max} sentences`,
+    );
+}
+
+/** New writes are brief; existing snapshots retain their original read schema. */
+export const CausalObservationSchema = storedObservationSchema.extend({
+  observation: sentences(2, 600),
+  suspected_mechanism: sentences(2, 600),
+  impact: sentences(1, 300),
+  recommendation: z
+    .string()
+    .trim()
+    .min(1)
+    .max(400)
+    .refine((value) => {
+      const lines = value.split(/\r?\n/).filter((line) => line.trim());
+      return (
+        lines.length <= 2 && (lines.length === 1 || lines.every((line) => /^\s*[-*] /.test(line)))
+      );
+    }, "Use at most two action bullets"),
+  evidence: z
+    .array(
+      storedObservationSchema.shape.evidence.element.extend({
+        content: z.string().trim().min(1).max(300),
+      }),
+    )
+    .min(1)
+    .max(5)
+    .superRefine((items, context) => {
+      const content = items.map((item) => item.content).join("\n");
+      if (content.length > 300 || content.split(/\r?\n/).length > 5)
+        context.addIssue({
+          code: "custom",
+          message: "Evidence must fit in 300 characters and 5 lines",
+        });
+      if (JSON.stringify(items.map((item) => item.metadata)).length > 2000)
+        context.addIssue({
+          code: "custom",
+          message: "Evidence metadata must fit in 2000 characters",
+        });
+    }),
+});
+export const CausalEntrySchema = storedObservationSchema.extend({
   id: z.uuid(),
   timestamp: z.iso.datetime(),
+  occurrence_count: z.number().int().min(1).optional(),
+  occurrence_timestamps: z.array(z.iso.datetime()).max(20).optional(),
+  occurrence_ids: z.array(z.string().max(500)).max(20).optional(),
+  supervisor_confirmed: z.boolean().optional(),
 });
 export type CausalObservation = z.infer<typeof CausalObservationSchema>;
 export type CausalEntry = z.infer<typeof CausalEntrySchema>;
@@ -54,6 +109,27 @@ export interface NotebookFilter {
   workspace_id?: string;
   anti_pattern?: string;
   keyword?: string;
+}
+export interface NotebookOccurrences {
+  count: number;
+  ids: string[];
+  timestamps: string[];
+}
+
+function matchesObservation(entry: CausalEntry, value: CausalObservation, automatic = false) {
+  if (entry.workspace_id !== value.workspace_id || entry.session_id !== value.session_id)
+    return false;
+  if (
+    value.alert_id &&
+    (entry.alert_id === value.alert_id || entry.occurrence_ids?.includes(value.alert_id))
+  )
+    return true;
+  if (value.triggerKey && entry.triggerKey === value.triggerKey) return true;
+  return (
+    !automatic &&
+    entry.suspected_mechanism.trim().toLowerCase() ===
+      value.suspected_mechanism.trim().toLowerCase()
+  );
 }
 
 export function assertNotebookSupervisor(principal: NotebookPrincipal): void {
@@ -126,8 +202,9 @@ export class CausalNotebook {
       .catch(() => undefined)
       .then(async () => {
         const entries = await this.load();
+        const before = JSON.stringify(entries);
         const result = operation(entries);
-        await this.save(entries);
+        if (JSON.stringify(entries) !== before) await this.save(entries);
         return result;
       });
     mutations.set(this.path, pending);
@@ -166,24 +243,55 @@ export class CausalNotebook {
   write(
     principal: NotebookPrincipal,
     observation: CausalObservation,
-    preserveReview = false,
+    options: { automatic?: boolean; occurrences?: NotebookOccurrences } = {},
   ): Promise<CausalEntry> {
     const value = CausalObservationSchema.parse(observation);
     return this.mutate(principal, (entries) => {
-      const existing = value.alert_id
-        ? entries.find((entry) => entry.alert_id === value.alert_id)
-        : undefined;
+      const existing = entries.find((entry) => matchesObservation(entry, value, options.automatic));
+      const now = new Date().toISOString();
+      const previous = {
+        occurrence_count: existing ? 1 : 0,
+        occurrence_ids: [] as string[],
+        occurrence_timestamps: existing ? [existing.timestamp] : [],
+        supervisor_confirmed: false,
+        protocol_candidate: false,
+        alert_id: "",
+        ...existing,
+      };
+      const batch = options.occurrences ?? {
+        count: 1,
+        ids: value.alert_id ? [value.alert_id] : [],
+        timestamps: [now],
+      };
+      const known = [
+        ...new Set([...previous.occurrence_ids, ...(previous.alert_id ? [previous.alert_id] : [])]),
+      ];
+      const added = batch.count - batch.ids.filter((id) => known.includes(id)).length;
+      const count = previous.occurrence_count + Math.max(0, added);
+      const confirmed =
+        !options.automatic || previous.supervisor_confirmed || previous.protocol_candidate;
+      const aggregate = {
+        occurrence_count: Math.max(1, count),
+        occurrence_ids: [...new Set([...known, ...batch.ids])].slice(-20),
+        occurrence_timestamps: [
+          ...previous.occurrence_timestamps,
+          ...(added > 0 ? batch.timestamps : []),
+        ].slice(-20),
+        supervisor_confirmed: confirmed,
+        protocol_candidate: Boolean(
+          count >= 2 && confirmed && (value.protocol_candidate || previous.protocol_candidate),
+        ),
+      };
       if (existing) {
-        Object.assign(
-          existing,
-          preserveReview ? { evidence: value.evidence, observation: value.observation } : value,
-        );
+        if (!options.automatic || !confirmed) Object.assign(existing, value);
+        Object.assign(existing, aggregate);
         return existing;
       }
       const entry = CausalEntrySchema.parse({
         ...value,
         id: randomUUID(),
         timestamp: new Date().toISOString(),
+        ...aggregate,
       });
       entries.push(entry);
       return entry;
@@ -198,7 +306,10 @@ export class CausalNotebook {
     return this.mutate(principal, (entries) => {
       const entry = entries.find((item) => item.id === id);
       if (!entry) throw new Error("Causal Notebook entry not found");
-      Object.assign(entry, value);
+      Object.assign(entry, value, {
+        supervisor_confirmed: true,
+        protocol_candidate: value.protocol_candidate && (entry.occurrence_count ?? 1) >= 2,
+      });
       return entry;
     });
   }

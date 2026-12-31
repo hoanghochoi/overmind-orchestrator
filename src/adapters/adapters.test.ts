@@ -273,6 +273,38 @@ describe("Overmind driver adapters", () => {
     }
   });
 
+  test("configures native Antigravity (agy acp) role agents without overriding USERPROFILE", async () => {
+    const root = await mkdtemp(join(tmpdir(), "overmind-antigravity-"));
+    try {
+      const adapter = DriverRegistry.getAdapter("antigravity");
+      const supEnv = await adapter.buildSpawnEnv("supervisor", { homeDirectory: root });
+      const leadEnv = await adapter.buildSpawnEnv("lead", { homeDirectory: root });
+      const peerEnv = await adapter.buildSpawnEnv("peer", { homeDirectory: root });
+      for (const env of [supEnv, leadEnv, peerEnv]) {
+        expect(env).not.toHaveProperty("USERPROFILE");
+        expect(env).not.toHaveProperty("HOME");
+      }
+      expect(supEnv.OVERMIND_AGY_AGENT).toBe("overmind-supervisor");
+      expect(leadEnv.OVERMIND_AGY_AGENT).toBe("overmind-lead");
+      expect(peerEnv.OVERMIND_AGY_AGENT).toBe("overmind-peer");
+      const agentsDir = join(root, ".gemini", "config", "agents");
+      const supAgent = await readFile(join(agentsDir, "overmind-supervisor.md"), "utf8");
+      expect(supAgent).toContain("name: overmind-supervisor");
+      expect(supAgent).toContain("  - read_file\n");
+      expect(supAgent).not.toMatch(/ - (?:write_file|edit_file|run_command|search_web|\w*subagents?)\n/u);
+      const leadAgent = await readFile(join(agentsDir, "overmind-lead.md"), "utf8");
+      expect(leadAgent).toContain("name: overmind-lead");
+      expect(leadAgent).toContain("  - run_command\n");
+      expect(leadAgent).not.toMatch(/ - (?:\w*subagents?|swarm|run_workflow)\n/u);
+      const peerAgent = await readFile(join(agentsDir, "overmind-peer.md"), "utf8");
+      expect(peerAgent).toContain("name: overmind-peer");
+      expect(peerAgent).toContain("  - generate_image\n");
+      expect(peerAgent).not.toMatch(/ - (?:search_web|read_url_content|\w*subagents?)\n/u);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("preserves dedicated role configuration and disables discovered native orchestration skills", async () => {
     const root = await mkdtemp(join(tmpdir(), "overmind-native-skills-"));
     try {

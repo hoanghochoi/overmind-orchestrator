@@ -7,8 +7,8 @@ import { OVERMIND_LAW_0, OVERMIND_LAW_2, OVERMIND_LAW_3, promptForRole } from ".
  * environment; the Overmind MCP server enforces tool authority per call.
  */
 
-export type OvermindRole = "supervisor" | "lead" | "peer";
-export type RoleShortName = "S" | "L" | "P";
+export type OvermindRole = "supervisor" | "lead" | "peer" | "watcher";
+export type RoleShortName = "S" | "L" | "P" | "W";
 
 /** Tools of the plugin's `overmind` MCP server shared by Supervisor and Lead. */
 export const OVERMIND_COORDINATION_TOOLS = Object.freeze([
@@ -32,6 +32,7 @@ export interface RoleSkillMatrix {
   readonly supervisor: SkillPolicy;
   readonly lead: SkillPolicy;
   readonly peer: SkillPolicy;
+  readonly watcher: SkillPolicy;
 }
 
 const PEER_EXTERNAL_SEARCH_DENY = Object.freeze([
@@ -116,6 +117,27 @@ export const DEFAULT_ROLE_SKILL_MATRIX: RoleSkillMatrix = Object.freeze({
       "create_workspace",
     ],
   }),
+  watcher: Object.freeze({
+    allowed_skills: ["room_snapshot", "room_read_evidence", "report_room_finding"],
+    denied_skills: [
+      "file_writer",
+      "code_editor",
+      "git_commit",
+      "terminal_exec",
+      "native_subagent_spawn",
+      "causal_notebook",
+      "causal_notebook_*",
+      "overmind_task_review",
+      "create_agent",
+      "send_agent_prompt",
+      "archive_agent",
+      "contract_lock",
+      "dual_seat",
+      "paseo*",
+      "orchestrat*",
+      ...PEER_EXTERNAL_SEARCH_DENY,
+    ],
+  }),
 });
 
 export interface RoleOverlay {
@@ -134,6 +156,8 @@ function roleName(role: OvermindRole | RoleShortName): OvermindRole {
       return "lead";
     case "P":
       return "peer";
+    case "W":
+      return "watcher";
     default:
       return role;
   }
@@ -203,6 +227,10 @@ export class SkillFilteringEngine {
       ),
       lead: enforceGlobalDeny("lead", matrix.lead ?? matrix.L ?? DEFAULT_ROLE_SKILL_MATRIX.lead),
       peer: enforceGlobalDeny("peer", matrix.peer ?? matrix.P ?? DEFAULT_ROLE_SKILL_MATRIX.peer),
+      watcher: enforceGlobalDeny(
+        "watcher",
+        matrix.watcher ?? matrix.W ?? DEFAULT_ROLE_SKILL_MATRIX.watcher,
+      ),
     });
   }
 
@@ -234,7 +262,7 @@ export class SkillFilteringEngine {
       role: resolved,
       allowed_skills: [...policy.allowed_skills],
       denied_skills: [...policy.denied_skills],
-      multi_agent_version: resolved === "peer" ? "disabled" : "paseo",
+      multi_agent_version: resolved === "peer" || resolved === "watcher" ? "disabled" : "paseo",
     };
   }
 
@@ -347,6 +375,7 @@ export const DEFAULT_ROLE_SKILLS = Object.freeze({
   S: DEFAULT_ROLE_SKILL_MATRIX.supervisor,
   L: DEFAULT_ROLE_SKILL_MATRIX.lead,
   P: DEFAULT_ROLE_SKILL_MATRIX.peer,
+  W: DEFAULT_ROLE_SKILL_MATRIX.watcher,
 });
 
 /**

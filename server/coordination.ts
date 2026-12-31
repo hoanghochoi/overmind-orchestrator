@@ -1,11 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
 import type { SeatProfile } from "./providers.js";
-import {
-  CONTRACT_LABEL,
-  createContractLock,
-  readContractLock,
-} from "./contract.js";
+import { CONTRACT_LABEL, createContractLock, readContractLock } from "./contract.js";
 import {
   CREATION_TICKET_ENV,
   CreationTickets,
@@ -32,13 +28,10 @@ import {
 } from "./review.js";
 import type { SeatStore } from "./seat-store.js";
 import { DetectionLog } from "./detection-log.js";
-import { escalatedAntiPatterns, type RepetitionTracker } from "./repetition.js";
+import { escalatedAntiPatterns, repetitionKey, type RepetitionTracker } from "./repetition.js";
 import { NAME_LABEL, pickName, seatTitle } from "./names.js";
 import type { IntentStore } from "./intent-store.js";
-import {
-  createSupervisorWake,
-  supervisorWakeInput,
-} from "./supervisor-wake.js";
+import { createSupervisorWake, supervisorWakeInput } from "./supervisor-wake.js";
 
 const agentId = z.string().trim().min(1);
 const prompt = z.string().trim().min(1).max(32_000);
@@ -70,16 +63,14 @@ function dualSeatBrief(
   question: string,
   side: string,
   direction: { label: string; brief: string },
-  criteria: readonly string[]
+  criteria: readonly string[],
 ): string {
   return [
     `[Overmind dual-seat · direction ${side}]`,
     `Decision under study:\n${question}`,
     `Your direction: ${direction.label}\n${direction.brief}`,
     `Criteria:\n${
-      criteria.length
-        ? criteria.map((criterion) => `- ${criterion}`).join("\n")
-        : "- None given."
+      criteria.length ? criteria.map((criterion) => `- ${criterion}`).join("\n") : "- None given."
     }`,
     "Research only this direction. Another Peer studies a different direction; you will not see its brief or result, and must not look for it.",
     "Read the code and gather the evidence you need, but do not modify files in the workspace or its git state. Build any prototype only in a new temporary directory outside the workspace.",
@@ -92,7 +83,7 @@ const task = z
   .min(1)
   .max(60)
   .describe(
-    "A few words naming the work, in the Human's language, e.g. \"Tạo ảnh cây cối\". Overmind titles the seat '<Name> - <Role> - <task>'."
+    "A few words naming the work, in the Human's language, e.g. \"Tạo ảnh cây cối\". Overmind titles the seat '<Name> - <Role> - <task>'.",
   );
 const effort = z
   .string()
@@ -100,14 +91,13 @@ const effort = z
   .min(1)
   .max(24)
   .describe(
-    "Thinking level for the new agent, one its profile's model offers; an unknown level is refused with the valid ones. Omit for the configured default."
+    "Thinking level for the new agent, one its profile's model offers; an unknown level is refused with the valid ones. Omit for the configured default.",
   );
 const AWAIT_REPORT =
   "End your turn now and wait idle. Overmind sends you its result as a new message when its turn ends; do not poll its status or activity, sleep, or loop while it works.";
 export const COORDINATION_TOOLS = {
   list_agents: {
-    description:
-      "List agents with their Overmind role, parent, workspace and status.",
+    description: "List agents with their Overmind role, parent, workspace and status.",
     schema: z.object({ includeArchived: z.boolean().optional() }).strict(),
     roles: BOTH,
   },
@@ -120,9 +110,7 @@ export const COORDINATION_TOOLS = {
   get_agent_activity: {
     description:
       "Recent timeline of an agent you coordinate. Refused while it still owes you a report: wait for that report instead.",
-    schema: z
-      .object({ agentId, limit: z.number().int().min(1).max(50).optional() })
-      .strict(),
+    schema: z.object({ agentId, limit: z.number().int().min(1).max(50).optional() }).strict(),
     roles: BOTH,
   },
   list_workspaces: {
@@ -148,7 +136,7 @@ export const COORDINATION_TOOLS = {
   },
   create_agent: {
     description:
-      "Supervisor: create an overmind-lead attached to you in workspaceId. Lead: create an overmind-peer attached to you in your workspace; pick an effort proportionate to the task. The prompt starts its first task; its result is reported back to you.",
+      "Supervisor: create an overmind-lead attached to you in workspaceId. Lead: create an overmind-peer attached to you in your workspace; pick an effort proportionate to the task. Set labels overmind.task.lane to a stable product outcome, preserving it across replacements and candidates. A stalled lane needs Supervisor newApproach; changing an agent does not reset its budget. The prompt starts its first task; its result is reported back to you.",
     schema: z
       .object({
         prompt,
@@ -156,6 +144,7 @@ export const COORDINATION_TOOLS = {
         workspaceId: z.string().trim().min(1).optional(),
         labels: taskLabels,
         effort: effort.optional(),
+        newApproach: z.string().trim().min(20).max(4000).optional(),
       })
       .strict(),
     roles: BOTH,
@@ -197,7 +186,7 @@ export const COORDINATION_TOOLS = {
                 label: z.string().trim().min(1).max(40),
                 brief: z.string().trim().min(10).max(4000),
               })
-              .strict()
+              .strict(),
           )
           .length(2),
         criteria: z.array(z.string().trim().min(1).max(500)).max(10).optional(),
@@ -256,7 +245,7 @@ export const COORDINATION_TOOLS = {
                   answer: intentText,
                   humanQuotes: z.array(intentText).min(1).max(10),
                 })
-                .strict()
+                .strict(),
             )
             .min(1)
             .max(10),
@@ -274,6 +263,17 @@ export const COORDINATION_TOOLS = {
         agentId: z.string().trim().min(1).optional(),
         rule: z.string().trim().min(1).optional(),
         confirmed: z.boolean().optional(),
+      })
+      .strict(),
+    roles: ["supervisor"],
+  },
+  audit_room: {
+    description:
+      "Supervisor only. Trigger an immediate Room Watcher audit of a workspace (room) to inspect Lead/Peer delta timelines and git diff against Agent Law and Antipatterns.",
+    schema: z
+      .object({
+        workspaceId: z.string().trim().min(1),
+        reason: z.string().trim().max(300).optional(),
       })
       .strict(),
     roles: ["supervisor"],
@@ -298,8 +298,8 @@ export const COORDINATION_TOOLS = {
 export type CoordinationTool = keyof typeof COORDINATION_TOOLS;
 
 export function toolsForRole(role: Role): CoordinationTool[] {
-  return (Object.keys(COORDINATION_TOOLS) as CoordinationTool[]).filter(
-    (name) => (COORDINATION_TOOLS[name].roles as readonly Role[]).includes(role)
+  return (Object.keys(COORDINATION_TOOLS) as CoordinationTool[]).filter((name) =>
+    (COORDINATION_TOOLS[name].roles as readonly Role[]).includes(role),
   );
 }
 
@@ -316,8 +316,8 @@ function summary(seat: Seat) {
     archivedAt: seat.archivedAt,
     labels: Object.fromEntries(
       Object.entries(seat.labels).filter(
-        ([key]) => key.startsWith("overmind.") && key !== TASK_AGREEMENT_LABEL
-      )
+        ([key]) => key.startsWith("overmind.") && key !== TASK_AGREEMENT_LABEL,
+      ),
     ),
   };
 }
@@ -332,6 +332,12 @@ export interface CoordinatorDependencies {
   intents: IntentStore;
   /** Registered profiles to create seats from; the SDK requires `provider/model`. */
   profiles: () => Promise<SeatProfile[]>;
+  /** Optional Room Watcher hooks for manual audits and clearing resolved room findings. */
+  auditRoom?: (
+    workspaceId: string,
+    reason: string,
+  ) => Promise<{ triggered: boolean; watcherAgentId: string | null; reason: string }>;
+  onRoomResolved?: (workspaceId: string | null | undefined) => void;
 }
 
 /** Overmind's control plane: every call is checked against the caller's live role. */
@@ -342,9 +348,7 @@ export class Coordinator {
 
   /** Serialize label mutations per Lead so checks and writes see one state. */
   private exclusive<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const run = (this.locks.get(key) ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(work);
+    const run = (this.locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(work);
     this.locks.set(key, run);
     void run
       .catch(() => undefined)
@@ -361,7 +365,7 @@ export class Coordinator {
   /** The live caller must hold a role the tool allows. */
   private async authorize(callerId: string, name: string) {
     const caller = await this.seat(callerId);
-    if (!caller?.role || caller.archivedAt || caller.role === "peer")
+    if (!caller?.role || caller.archivedAt || caller.role === "peer" || caller.role === "watcher")
       denied("Overmind tools require an active Supervisor or Lead");
     const tool = COORDINATION_TOOLS[name as CoordinationTool];
     if (!tool || !(tool.roles as readonly Role[]).includes(caller.role))
@@ -381,7 +385,7 @@ export class Coordinator {
         const overlays = await this.deps.seats.getMany(ids);
         return {
           agents: page.entries.map((entry) =>
-            summary(seatFrom(entry.agent, overlays[entry.agent.id] ?? {}))
+            summary(seatFrom(entry.agent, overlays[entry.agent.id] ?? {})),
           ),
         };
       }
@@ -425,40 +429,30 @@ export class Coordinator {
       case "list_providers":
         return paseo.providers.listAvailable();
       case "list_models":
-        return paseo.providers.listModels(
-          (input as { provider: string }).provider
-        );
+        return paseo.providers.listModels((input as { provider: string }).provider);
       case "create_supervisor_wake":
-        return createSupervisorWake(
-          caller.id,
-          input as z.infer<typeof supervisorWakeInput>
-        );
+        return createSupervisorWake(caller.id, input as z.infer<typeof supervisorWakeInput>);
       case "create_agent":
         return this.createAgent(
           caller,
-          input as z.infer<typeof COORDINATION_TOOLS.create_agent.schema>
+          input as z.infer<typeof COORDINATION_TOOLS.create_agent.schema>,
         );
       case "ask_supervisor":
         return this.askSupervisor(
           caller,
-          input as z.infer<typeof COORDINATION_TOOLS.ask_supervisor.schema>
+          input as z.infer<typeof COORDINATION_TOOLS.ask_supervisor.schema>,
         );
       case "answer_peer_question":
         return this.answerPeerQuestion(
           caller,
-          input as z.infer<
-            typeof COORDINATION_TOOLS.answer_peer_question.schema
-          >
+          input as z.infer<typeof COORDINATION_TOOLS.answer_peer_question.schema>,
         );
       case "dual_seat":
-        return this.dualSeat(
-          caller,
-          input as z.infer<typeof COORDINATION_TOOLS.dual_seat.schema>
-        );
+        return this.dualSeat(caller, input as z.infer<typeof COORDINATION_TOOLS.dual_seat.schema>);
       case "send_agent_prompt":
         return this.sendPrompt(
           caller,
-          input as z.infer<typeof COORDINATION_TOOLS.send_agent_prompt.schema>
+          input as z.infer<typeof COORDINATION_TOOLS.send_agent_prompt.schema>,
         );
       case "archive_agent": {
         const target = await this.seat((input as { agentId: string }).agentId);
@@ -467,35 +461,34 @@ export class Coordinator {
         return paseo.agents.ref(target.id).archive();
       }
       case "overmind_task_review":
-        return this.review(
-          caller,
-          input as z.infer<typeof supervisorTaskInput>
-        );
+        return this.review(caller, input as z.infer<typeof supervisorTaskInput>);
       case "product_intent":
         return this.productIntent(
           caller,
-          input as z.infer<typeof COORDINATION_TOOLS.product_intent.schema>
+          input as z.infer<typeof COORDINATION_TOOLS.product_intent.schema>,
         );
       case "sensor_log":
-        return this.sensorLog(
-          input as z.infer<typeof COORDINATION_TOOLS.sensor_log.schema>
-        );
+        return this.sensorLog(input as z.infer<typeof COORDINATION_TOOLS.sensor_log.schema>);
+      case "audit_room": {
+        const { workspaceId, reason } = input as { workspaceId: string; reason?: string };
+        if (!this.deps.auditRoom)
+          return { triggered: false, watcherAgentId: null, reason: "Watcher service unavailable." };
+        return this.deps.auditRoom(workspaceId, reason ?? "supervisor-requested");
+      }
       case "contract_lock":
         return this.contractLock(
           caller,
-          input as z.infer<typeof COORDINATION_TOOLS.contract_lock.schema>
+          input as z.infer<typeof COORDINATION_TOOLS.contract_lock.schema>,
         );
     }
   }
 
-  private async sensorLog(
-    filter: z.infer<typeof COORDINATION_TOOLS.sensor_log.schema>
-  ) {
+  private async sensorLog(filter: z.infer<typeof COORDINATION_TOOLS.sensor_log.schema>) {
     const entries = (await this.deps.detections.read()).filter(
       (entry) =>
         (!filter.agentId || entry.agentId === filter.agentId) &&
         (!filter.rule || entry.patterns.includes(filter.rule)) &&
-        (filter.confirmed === undefined || entry.confirmed === filter.confirmed)
+        (filter.confirmed === undefined || entry.confirmed === filter.confirmed),
     );
     const antiPatterns: Record<string, number> = {};
     for (const entry of entries)
@@ -511,17 +504,12 @@ export class Coordinator {
 
   private async createAgent(
     caller: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.create_agent.schema>
+    input: z.infer<typeof COORDINATION_TOOLS.create_agent.schema>,
   ) {
     const role = NEXT_ROLE[caller.role!]!;
-    const workspaceId =
-      role === "lead" ? input.workspaceId : caller.workspaceId;
+    const workspaceId = role === "lead" ? input.workspaceId : caller.workspaceId;
     if (!workspaceId) denied("a Lead needs the target workspaceId");
-    if (
-      role === "peer" &&
-      input.workspaceId &&
-      input.workspaceId !== caller.workspaceId
-    )
+    if (role === "peer" && input.workspaceId && input.workspaceId !== caller.workspaceId)
       denied("a Peer stays in its Lead's workspace");
     const lead = role === "lead" ? null : caller;
     return this.exclusive(lead?.id ?? caller.id, async () => {
@@ -541,58 +529,83 @@ export class Coordinator {
       task: string;
       labels?: Record<string, string>;
       effort?: string;
-    }
+      newApproach?: string;
+    },
   ): Promise<string> {
     const profile = await this.profileFor(role);
     if (input.effort && !profile.efforts.includes(input.effort))
       denied(
         `effort ${input.effort} is not offered by ${role}; choose one of: ${
           profile.efforts.join(", ") || "none"
-        }`
+        }`,
       );
     const labels: Record<string, string> = { ...input.labels };
+    labels["overmind.task.lane"] ??= caller.labels["overmind.task.lane"] ?? input.task;
     if (role === "peer") {
       assertScopeDispatch(caller);
       if (await assertPeerTask(labels, caller, input.prompt))
         labels["overmind.task.kind"] = "test-generation";
     }
+    const key = repetitionKey("", workspaceId, role, labels);
+    const redirect = await this.checkWorkflow(caller, key, input.newApproach);
+    const peerKey = repetitionKey("", workspaceId, "peer", labels);
+    const peerRedirect =
+      role === "lead" && (await this.checkWorkflow(caller, peerKey, input.newApproach));
     const name = await this.freeName();
     labels[NAME_LABEL] = name;
     const title = seatTitle(name, role, input.task);
     // A Lead owns its workspace; Peers share it, so only a Lead names it.
-    if (role === "lead")
-      await this.deps.paseo.workspaces.ref(workspaceId).setTitle(title);
-    const handle = await this.deps.paseo.workspaces
-      .ref(workspaceId)
-      .agents.create({
-        config: {
-          provider: `${profile.provider}/${profile.model}`,
-          ...(input.effort ? { thinkingOptionId: input.effort } : {}),
-        },
-        parent: caller.id,
-        title,
-        prompt: input.prompt,
-        labels,
-        env: {
-          [CREATION_TICKET_ENV]: this.deps.tickets.issue(role, caller.id),
-        },
-      });
+    if (role === "lead") await this.deps.paseo.workspaces.ref(workspaceId).setTitle(title);
+    const handle = await this.deps.paseo.workspaces.ref(workspaceId).agents.create({
+      config: {
+        provider: `${profile.provider}/${profile.model}`,
+        ...(input.effort ? { thinkingOptionId: input.effort } : {}),
+      },
+      parent: caller.id,
+      title,
+      prompt: input.newApproach
+        ? `${input.prompt}\n\nNew approach: ${input.newApproach}`
+        : input.prompt,
+      labels,
+      env: {
+        [CREATION_TICKET_ENV]: this.deps.tickets.issue(role, caller.id),
+      },
+    });
+    if (redirect) await this.redirectWorkflow(key, input.newApproach!);
+    if (peerRedirect) await this.redirectWorkflow(peerKey, input.newApproach!);
     return handle.id;
   }
 
+  private async checkWorkflow(caller: Seat, key: string, newApproach?: string): Promise<boolean> {
+    const labels = await this.deps.seats.get(key);
+    if (!escalatedAntiPatterns(labels).length) return false;
+    if (
+      caller.role !== "supervisor" ||
+      !newApproach ||
+      labels["overmind.workflow.last_approach"] === newApproach.trim().toLowerCase()
+    )
+      throw new Error(
+        "OVERMIND_WORKFLOW_STALLED: this lane exhausted its budget across agents/candidates. Ask the Supervisor to reconcile the existing evidence and send a different newApproach; do not replace the agent or rerun the same gates.",
+      );
+    return true;
+  }
+
+  private async redirectWorkflow(key: string, newApproach: string): Promise<void> {
+    await this.deps.repetition.redirect(key);
+    await this.deps.seats.merge(key, {
+      "overmind.workflow.last_approach": newApproach.trim().toLowerCase(),
+    });
+  }
+
   private async profileFor(role: Role): Promise<SeatProfile> {
-    const profile = (await this.deps.profiles()).find(
-      (entry) => entry.role === role
-    );
+    const profile = (await this.deps.profiles()).find((entry) => entry.role === role);
     if (profile) return profile;
-    throw new Error(
-      `Chưa cấu hình model cho Overmind ${role}. Mở Overmind Command → Settings.`
-    );
+    throw new Error(`Chưa cấu hình model cho Overmind ${role}. Mở Overmind Command → Settings.`);
   }
 
   private async productIntent(
     caller: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.product_intent.schema>
+    input: z.infer<typeof COORDINATION_TOOLS.product_intent.schema>,
   ) {
     const { intents } = this.deps;
     if (input.action === "read") return intents.read(input.project);
@@ -609,9 +622,7 @@ export class Coordinator {
       };
     }
     // shortcut: reads the last 200 items; an answer older than that cannot be quoted.
-    const { messages } = humanReviewContext(
-      await recentTimeline(this.deps.paseo, caller.id, 200)
-    );
+    const { messages } = humanReviewContext(await recentTimeline(this.deps.paseo, caller.id, 200));
     const unquoted = input.answers
       .flatMap((answer) => answer.humanQuotes)
       .filter((quote) => !messages.some((message) => message.includes(quote)));
@@ -619,7 +630,7 @@ export class Coordinator {
       throw new Error(
         `OVERMIND_INTENT_DENIED: these quotes are not in the Human's messages to you: ${unquoted
           .map((quote) => JSON.stringify(quote))
-          .join(", ")}`
+          .join(", ")}`,
       );
     const recorded = await intents.record(
       input.project,
@@ -628,9 +639,7 @@ export class Coordinator {
         answer,
         humanQuotes,
       })),
-      input.answers.flatMap((answer) =>
-        answer.questionId ? [answer.questionId] : []
-      )
+      input.answers.flatMap((answer) => (answer.questionId ? [answer.questionId] : [])),
     );
     const open = await intents.openCount();
     await this.deps.seats.merge(caller.id, {
@@ -641,7 +650,7 @@ export class Coordinator {
 
   private async askSupervisor(
     lead: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.ask_supervisor.schema>
+    input: z.infer<typeof COORDINATION_TOOLS.ask_supervisor.schema>,
   ) {
     const supervisor = lead.parentId ? await this.seat(lead.parentId) : null;
     if (supervisor?.role !== "supervisor" || supervisor.archivedAt)
@@ -653,11 +662,7 @@ export class Coordinator {
       `Question:\n${input.question}`,
       ...(input.context ? [`Context:\n${input.context}`] : []),
       ...(input.options?.length
-        ? [
-            `Options:\n${input.options
-              .map((option) => `- ${option}`)
-              .join("\n")}`,
-          ]
+        ? [`Options:\n${input.options.map((option) => `- ${option}`).join("\n")}`]
         : []),
       `Answer with send_agent_prompt to ${lead.id}. If the answer depends on the Human's product intent or changes the agreed scope, ask the Human first and relay the decision precisely.`,
     ];
@@ -674,31 +679,27 @@ export class Coordinator {
 
   private async answerPeerQuestion(
     lead: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.answer_peer_question.schema>
+    input: z.infer<typeof COORDINATION_TOOLS.answer_peer_question.schema>,
   ) {
     const peer = await this.seat(input.agentId);
     assertTarget(lead, "answer_peer_question", peer);
     const current = await this.deps.paseo.agents.ref(peer.id).refresh();
     const request = current?.agent.pendingPermissions?.find(
-      (entry) => entry.id === input.requestId
+      (entry) => entry.id === input.requestId,
     );
     if (!request)
       throw new Error(
-        `OVERMIND_QUESTION_NOT_FOUND: ${input.requestId} is not pending on ${peer.id}`
+        `OVERMIND_QUESTION_NOT_FOUND: ${input.requestId} is not pending on ${peer.id}`,
       );
     if (request.kind !== "question")
-      throw new Error(
-        `OVERMIND_QUESTION_KIND: ${input.requestId} is not a question permission`
-      );
+      throw new Error(`OVERMIND_QUESTION_KIND: ${input.requestId} is not a question permission`);
     const questions = Array.isArray(
-      (request.input as { questions?: unknown } | undefined)?.questions
+      (request.input as { questions?: unknown } | undefined)?.questions,
     )
       ? (request.input as { questions: unknown[] }).questions
       : [];
     if (!questions.length)
-      throw new Error(
-        `OVERMIND_QUESTION_EMPTY: ${input.requestId} has no questions`
-      );
+      throw new Error(`OVERMIND_QUESTION_EMPTY: ${input.requestId} has no questions`);
     const answers: Record<string, string> = {};
     for (const [index, raw] of questions.entries()) {
       const question = raw as {
@@ -712,15 +713,9 @@ export class Coordinator {
         typeof question.question === "string" ? question.question : null,
         typeof question.title === "string" ? question.title : null,
       ].filter((key): key is string => Boolean(key));
-      const answer = keys
-        .map((key) => input.answers[key])
-        .find((value) => value !== undefined);
+      const answer = keys.map((key) => input.answers[key]).find((value) => value !== undefined);
       if (!answer)
-        throw new Error(
-          `OVERMIND_ANSWER_MISSING: answer question ${
-            index + 1
-          } before submitting`
-        );
+        throw new Error(`OVERMIND_ANSWER_MISSING: answer question ${index + 1} before submitting`);
       answers[`Question ${index + 1}`] = answer;
       for (const key of keys) answers[key] = answer;
     }
@@ -728,17 +723,14 @@ export class Coordinator {
       requestId: input.requestId,
       response: {
         behavior: "allow",
-        updatedInput: { ...(request.input ?? {}), answers },
+        updatedInput: { ...request.input, answers },
       },
     });
     this.deps.relay.clearPeerQuestion(peer.id, input.requestId);
     return { agentId: peer.id, requestId: input.requestId, accepted: true };
   }
 
-  private dualSeat(
-    lead: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.dual_seat.schema>
-  ) {
+  private dualSeat(lead: Seat, input: z.infer<typeof COORDINATION_TOOLS.dual_seat.schema>) {
     const workspaceId = lead.workspaceId;
     if (!workspaceId) denied("a dual-seat needs the Lead's workspace");
     const criteria = input.criteria ?? [];
@@ -764,12 +756,7 @@ export class Coordinator {
             .catch(() => undefined);
         throw error;
       }
-      await this.deps.relay.expectPanel(
-        lead.id,
-        input.question,
-        criteria,
-        members
-      );
+      await this.deps.relay.expectPanel(lead.id, input.question, criteria, members);
       return {
         peers: members.map((member) => ({
           side: member.side,
@@ -784,11 +771,8 @@ export class Coordinator {
     const page = await this.deps.paseo.agents.list();
     const taken = new Set(
       page.entries.map(
-        (entry) =>
-          entry.agent.labels?.[NAME_LABEL] ??
-          entry.agent.title?.split(" - ")[0] ??
-          ""
-      )
+        (entry) => entry.agent.labels?.[NAME_LABEL] ?? entry.agent.title?.split(" - ")[0] ?? "",
+      ),
     );
     return pickName(taken);
   }
@@ -798,23 +782,29 @@ export class Coordinator {
     if (this.deps.relay.isAsking(target.id)) return;
     if (this.deps.relay.awaitsReport(target.id, caller.id))
       throw new Error(
-        `OVERMIND_AWAIT_REPORT: ${target.id} is still working on what you sent it. ${AWAIT_REPORT}`
+        `OVERMIND_AWAIT_REPORT: ${target.id} is still working on what you sent it. ${AWAIT_REPORT}`,
       );
   }
 
   private async sendPrompt(
     caller: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.send_agent_prompt.schema>
+    input: z.infer<typeof COORDINATION_TOOLS.send_agent_prompt.schema>,
   ) {
     const target = await this.seat(input.agentId);
     assertTarget(caller, "send_agent_prompt", target);
     const lead = target.role === "lead" ? target : caller;
     return this.exclusive(lead.id, async () => {
       assertScopeDispatch(lead);
-      if (
-        target.role === "peer" &&
-        (await assertPeerTask(target.labels, lead, input.prompt))
-      )
+      const key = repetitionKey(target.id, target.workspaceId, target.role, target.labels);
+      const workflowRedirect =
+        key.startsWith("workflow:") && (await this.checkWorkflow(caller, key, input.newApproach));
+      const peerKey = repetitionKey(target.id, target.workspaceId, "peer", target.labels);
+      const peerRedirect =
+        caller.role === "supervisor" &&
+        target.role === "lead" &&
+        peerKey.startsWith("workflow:") &&
+        (await this.checkWorkflow(caller, peerKey, input.newApproach));
+      if (target.role === "peer" && (await assertPeerTask(target.labels, lead, input.prompt)))
         await this.deps.seats.merge(target.id, {
           "overmind.task.kind": "test-generation",
         });
@@ -822,8 +812,8 @@ export class Coordinator {
       if (stalled.length && !input.newApproach)
         throw new Error(
           `OVERMIND_REDIRECT_REQUIRED: ${target.id} repeated ${stalled.join(
-            ", "
-          )} without progress; resend with newApproach describing a different direction`
+            ", ",
+          )} without progress; resend with newApproach describing a different direction`,
         );
       const text = input.newApproach
         ? `${input.prompt}\n\nNew approach (replaces the one that kept failing): ${input.newApproach}`
@@ -832,9 +822,13 @@ export class Coordinator {
         sourceAgentId: caller.id,
         activeTurnBehavior: input.activeTurnBehavior ?? "steer",
       });
-      if (input.newApproach) await this.deps.repetition.redirect(target.id);
-      if (caller.role === "supervisor")
-        await this.deps.relay.answered(target.id);
+      if (input.newApproach) {
+        await this.deps.repetition.redirect(target.id);
+        this.deps.onRoomResolved?.(target.workspaceId);
+      }
+      if (workflowRedirect) await this.redirectWorkflow(key, input.newApproach!);
+      if (peerRedirect) await this.redirectWorkflow(peerKey, input.newApproach!);
+      if (caller.role === "supervisor") await this.deps.relay.answered(target.id);
       // Paseo cannot retitle an agent after creation; the Lead's workspace carries the current work.
       const name = target.labels[NAME_LABEL];
       if (input.task && name && target.role === "lead" && target.workspaceId)
@@ -851,11 +845,7 @@ export class Coordinator {
       const target = await this.seat(input.agentId);
       assertReviewTarget(supervisor, target);
       // shortcut: reads the last 200 items; a longer brainstorm needs paging here.
-      const timeline = await recentTimeline(
-        this.deps.paseo,
-        supervisor.id,
-        200
-      );
+      const timeline = await recentTimeline(this.deps.paseo, supervisor.id, 200);
       if (input.action === "context")
         return {
           humanMessages: humanReviewContext(timeline).messages,
@@ -864,22 +854,15 @@ export class Coordinator {
           status: target.labels["overmind.task.status"] ?? null,
         };
       if (input.action === "agreement") {
-        const agreement = createTaskAgreement(
-          supervisor,
-          target,
-          input,
-          timeline
-        );
-        const resumed =
-          target.labels["overmind.review.decision"] === "needs_human";
+        const agreement = createTaskAgreement(supervisor, target, input, timeline);
+        const resumed = target.labels["overmind.review.decision"] === "needs_human";
         await this.deps.seats.merge(target.id, {
           [TASK_AGREEMENT_LABEL]: JSON.stringify(agreement),
           ...(resumed
             ? {
                 "overmind.review.decision": "",
                 "overmind.task.status":
-                  target.status === "idle" &&
-                  target.labels["overmind.turn.outcome"] === "completed"
+                  target.status === "idle" && target.labels["overmind.turn.outcome"] === "completed"
                     ? "READY_FOR_REVIEW"
                     : "IN_PROGRESS",
               }
@@ -887,29 +870,26 @@ export class Coordinator {
         });
         return { agreement };
       }
-      const labels = supervisorReviewLabels(
-        supervisor,
-        target,
-        input,
-        timeline
-      );
+      const labels = supervisorReviewLabels(supervisor, target, input, timeline);
       assertReviewable(target, labels);
       await this.deps.seats.merge(target.id, labels);
+      if (input.decision === "accepted") {
+        await this.deps.repetition.resolve(
+          target.id,
+          target.workspaceId,
+          target.role,
+          target.labels,
+        );
+        this.deps.onRoomResolved?.(target.workspaceId);
+      }
       return { agentId: target.id, labels };
     });
   }
 
-  private contractLock(
-    lead: Seat,
-    input: z.infer<typeof COORDINATION_TOOLS.contract_lock.schema>
-  ) {
+  private contractLock(lead: Seat, input: z.infer<typeof COORDINATION_TOOLS.contract_lock.schema>) {
     return this.exclusive(lead.id, async () => {
       if (input.action === "lock") {
-        const lock = await createContractLock(
-          lead,
-          input.schemaPath,
-          input.apiContractPath
-        );
+        const lock = await createContractLock(lead, input.schemaPath, input.apiContractPath);
         await this.deps.seats.merge(lead.id, {
           [CONTRACT_LABEL]: JSON.stringify(lock),
         });

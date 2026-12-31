@@ -13,6 +13,13 @@ import { createNotebookActions, NOTEBOOK_ACTION_SCHEMAS } from "./actions/notebo
 import { projectRoot } from "./project-history.js";
 import { COORDINATION_TOOLS, toolsForRole, type Coordinator } from "./coordination.js";
 import { assertNotebookSupervisor, NOTEBOOK_TOOLS } from "./modules/causal_notebook.js";
+import type { NotebookAlertBuffer } from "./notebook-capture.js";
+import {
+  WATCHER_SERVER,
+  WATCHER_TOOL_NAMES,
+  WATCHER_TOOLS,
+  type RoomWatcher,
+} from "./watcher.js";
 
 const grantSchema = z.object({
   id: z.uuid(),
@@ -26,6 +33,7 @@ const accessSchema = z.object({
 export const NOTEBOOK_SERVER = "overmind_notebook";
 export const COORDINATION_SERVER = "overmind";
 export const SUPERVISOR_WAKE_SERVER = "overmind_wake";
+export { WATCHER_SERVER };
 export const CAPABILITY_ENV = "OVERMIND_CAPABILITY_ID";
 
 function result(value: unknown) {
@@ -54,6 +62,8 @@ export class CapabilityService {
     private readonly access: z.infer<typeof accessSchema>,
     private readonly paseo: PaseoApi,
     private readonly coordinator: Coordinator,
+    private readonly notebookAlerts?: NotebookAlertBuffer,
+    private readonly watcher?: RoomWatcher,
   ) {
     this.server = createServer((request, response) => {
       const pending = this.handle(request, response)
@@ -72,6 +82,8 @@ export class CapabilityService {
     accessPath: string,
     paseo: PaseoApi,
     coordinator: Coordinator,
+    notebookAlerts?: NotebookAlertBuffer,
+    watcher?: RoomWatcher,
   ): Promise<CapabilityService> {
     await mkdir(dirname(accessPath), { recursive: true });
     let access: z.infer<typeof accessSchema> = { port: 0, grants: [] };
@@ -80,7 +92,14 @@ export class CapabilityService {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const service = new CapabilityService(accessPath, access, paseo, coordinator);
+    const service = new CapabilityService(
+      accessPath,
+      access,
+      paseo,
+      coordinator,
+      notebookAlerts,
+      watcher,
+    );
     await new Promise<void>((resolve, reject) => {
       service.server.once("error", reject);
       service.server.listen(access.port, "127.0.0.1", () => {
@@ -112,13 +131,15 @@ export class CapabilityService {
     return saved;
   }
 
-  /** Replace stale Overmind servers with a fresh grant for a Supervisor or Lead. */
+  /** Replace stale Overmind servers with a fresh grant for Supervisor, Lead, or Watcher. */
   async prepare(config: AgentSessionConfig) {
     const mcpServers = { ...config.mcpServers };
     delete mcpServers[NOTEBOOK_SERVER];
     delete mcpServers[COORDINATION_SERVER];
+    delete mcpServers[WATCHER_SERVER];
     const role = roleForProvider(config.provider);
-    if (role !== "supervisor" && role !== "lead") return { mcpServers, capabilityId: null };
+    if (role !== "supervisor" && role !== "lead" && role !== "watcher")
+      return { mcpServers, capabilityId: null };
     const grant = { id: randomUUID(), token: randomBytes(32).toString("hex"), agentId: null };
     this.access.grants.push(grant);
     await this.save();
@@ -127,6 +148,10 @@ export class CapabilityService {
       url: `http://127.0.0.1:${this.access.port}/${path}/${grant.id}`,
       headers: { Authorization: `Bearer ${grant.token}` },
     });
+    if (role === "watcher") {
+      mcpServers[WATCHER_SERVER] = server("watcher");
+      return { mcpServers, capabilityId: grant.id };
+    }
     mcpServers[COORDINATION_SERVER] = server("overmind");
     if (role === "supervisor") mcpServers[NOTEBOOK_SERVER] = server("notebook");
     return { mcpServers, capabilityId: grant.id };
@@ -136,7 +161,7 @@ export class CapabilityService {
     const role = roleForProvider(principal.provider);
     const grant = this.access.grants.find((item) => item.id === id);
     if (
-      (role !== "supervisor" && role !== "lead") ||
+      (role !== "supervisor" && role !== "lead" && role !== "watcher") ||
       !grant ||
       (grant.agentId && grant.agentId !== principal.agentId)
     )
@@ -162,7 +187,8 @@ export class CapabilityService {
       request.headers.origin
     )
       throw new Error("OVERMIND_CAPABILITY_DENIED: invalid endpoint origin");
-    const [, kind, id] = /^\/(overmind|notebook|wake)\/([^/?#]+)$/.exec(request.url ?? "") ?? [];
+    const [, kind, id] =
+      /^\/(overmind|notebook|wake|watcher)\/([^/?#]+)$/.exec(request.url ?? "") ?? [];
     const grant = this.access.grants.find(
       (item) => item.id === id && request.headers.authorization === `Bearer ${item.token}`,
     );
@@ -172,7 +198,9 @@ export class CapabilityService {
     const mcp =
       kind === "notebook"
         ? await this.notebookServer(agentId)
-        : await this.coordinationServer(agentId, kind === "wake");
+        : kind === "watcher"
+          ? await this.watcherServer(agentId)
+          : await this.coordinationServer(agentId, kind === "wake");
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -233,6 +261,7 @@ export class CapabilityService {
     const actions = createNotebookActions(
       (id) => projectRoot(this.paseo, id),
       dirname(this.accessPath),
+      this.notebookAlerts,
     );
     const mcp = new McpServer(
       { name: NOTEBOOK_SERVER, version: "1" },
@@ -252,6 +281,37 @@ export class CapabilityService {
         if (!name) throw new Error("Unknown notebook action");
         assertNotebookSupervisor(await this.activeSeat(agentId));
         return result(await actions.get(name)!(principal, call.params.arguments));
+      } catch (error) {
+        return failure(error);
+      }
+    });
+    return mcp;
+  }
+
+  private async watcherServer(agentId: string): Promise<McpServer> {
+    if (!this.watcher) throw new Error("OVERMIND_CAPABILITY_DENIED: Watcher service unavailable");
+    const role = roleForProvider((await this.activeSeat(agentId)).provider);
+    if (role !== "watcher")
+      throw new Error("OVERMIND_CAPABILITY_DENIED: Overmind Watcher required");
+    const mcp = new McpServer(
+      { name: WATCHER_SERVER, version: "1" },
+      { capabilities: { tools: {} } },
+    );
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: WATCHER_TOOL_NAMES.map((name) => ({
+        name,
+        description: WATCHER_TOOLS[name].description,
+        inputSchema: {
+          ...z.toJSONSchema(WATCHER_TOOLS[name].schema),
+          type: "object" as const,
+        },
+      })),
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (call) => {
+      try {
+        return result(
+          await this.watcher!.callTool(agentId, call.params.name, call.params.arguments, this.paseo),
+        );
       } catch (error) {
         return failure(error);
       }

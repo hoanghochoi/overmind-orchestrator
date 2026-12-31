@@ -26,7 +26,7 @@ interface RolePolicy {
   readonly environmentKeys: readonly string[];
 }
 
-const ROLE_NAMES = new Set<DriverRole>(["supervisor", "lead", "peer"]);
+const ROLE_NAMES = new Set<DriverRole>(["supervisor", "lead", "peer", "watcher"]);
 /**
  * MCP servers a read-only Supervisor or a Peer keeps from the owner's config. Every other
  * server (cloud consoles, deploy tools) would act outside the sandbox, which never
@@ -40,7 +40,7 @@ function assertRole(role: DriverRole): void {
 }
 
 function sandboxModeForRole(role: DriverRole): RolePolicy["sandboxMode"] {
-  if (role === "supervisor") return "read-only";
+  if (role === "supervisor" || role === "watcher") return "read-only";
   // The Peer implements: it writes and reaches the network, only web search is denied.
   if (role === "peer") return "workspace-write";
   return undefined;
@@ -91,22 +91,30 @@ function rolePolicy(
         environmentKeys: ["PI_CODING_AGENT_DIR"],
       };
     }
-    case "agy":
-    case "antigravity": {
+    case "agy": {
       const providerRoot = join(root, ".gemini", "antigravity-cli");
       return {
         sandboxMode: sandboxModeForRole(role),
         homeDirectory: join(providerRoot, "roles", role),
         baselineConfigPath: join(providerRoot, "config.toml"),
-        // AGY has no documented config-dir override; HOME/USERPROFILE provide
-        // the physical boundary while the vendor-specific keys cover CLIs that
-        // do honor them.
+        // Legacy agy-acp isolates the Peer via HOME/USERPROFILE role home + PreToolUse hook.
         environmentKeys: [
           "GEMINI_HOME",
           "GEMINI_CLI_HOME",
           "HOME",
           "USERPROFILE",
         ],
+      };
+    }
+    case "antigravity": {
+      const providerRoot = join(root, ".gemini", "antigravity-cli");
+      return {
+        sandboxMode: sandboxModeForRole(role),
+        homeDirectory: join(providerRoot, "roles", role),
+        baselineConfigPath: join(providerRoot, "config.toml"),
+        // Native `agy acp` keeps the owner's HOME/USERPROFILE so Google OAuth stays valid;
+        // role tool limits are enforced via `--agent overmind-<role>` in `~/.gemini/config/agents/`.
+        environmentKeys: [],
       };
     }
     default: {
@@ -215,6 +223,7 @@ function enforcedOverlay(
           sandbox_workspace_write: { network_access: true },
         }
       : {}),
+    ...(role === "watcher" ? { web_search: "disabled" } : {}),
     agents: { enabled: false },
     features: {
       multi_agent: false,
@@ -222,17 +231,18 @@ function enforcedOverlay(
       ...(role === "supervisor" ? { memories: true } : {}),
     },
   };
+  const canSpawn = role === "supervisor" || role === "lead";
   return {
     memory: { causal_notebook: role === "supervisor" },
     ...(providerKnown
       ? {}
-      : { multi_agent_version: role === "peer" ? "disabled" : "paseo" }),
+      : { multi_agent_version: canSpawn ? "paseo" : "disabled" }),
     ...(providerKnown ? providerOverlay : {}),
     overmind: {
       role,
-      agents_enabled: role !== "peer",
-      multi_agent_version: role === "peer" ? "disabled" : "paseo",
-      websearch_enabled: role !== "peer",
+      agents_enabled: canSpawn,
+      multi_agent_version: canSpawn ? "paseo" : "disabled",
+      websearch_enabled: canSpawn,
       ...(sandboxMode ? { sandbox_mode: sandboxMode } : {}),
     },
   };
@@ -247,16 +257,16 @@ export function roleEnvironment(
   const root = resolve(options.homeDirectory ?? homedir());
   const policy = rolePolicy(driverName, role, root);
   const configPath = join(policy.homeDirectory, "config.toml");
+  const canSpawn = role === "supervisor" || role === "lead";
   const env: Record<string, string> = {
     OVERMIND_ROLE: role,
     OVERMIND_ROLE_HOME: policy.homeDirectory,
     OVERMIND_SANDBOX_MODE: policy.sandboxMode ?? "provider-default",
     "memory.causal_notebook": String(role === "supervisor"),
-    OVERMIND_AGENTS_ENABLED: role === "peer" ? "false" : "true",
-    OVERMIND_MULTI_AGENT_VERSION: role === "peer" ? "disabled" : "paseo",
-    OVERMIND_MODEL_CATALOG_MULTI_AGENT_VERSION:
-      role === "peer" ? "disabled" : "paseo",
-    OVERMIND_WEBSEARCH_ENABLED: role === "peer" ? "false" : "true",
+    OVERMIND_AGENTS_ENABLED: canSpawn ? "true" : "false",
+    OVERMIND_MULTI_AGENT_VERSION: canSpawn ? "paseo" : "disabled",
+    OVERMIND_MODEL_CATALOG_MULTI_AGENT_VERSION: canSpawn ? "paseo" : "disabled",
+    OVERMIND_WEBSEARCH_ENABLED: canSpawn ? "true" : "false",
   };
   for (const key of policy.environmentKeys) env[key] = policy.homeDirectory;
   return { role, roleHome: policy.homeDirectory, configPath, env };
@@ -410,7 +420,17 @@ export async function prepareRoleEnvironment(
   }
   await writeRoleConfig(environment.configPath, merged);
   const driver = driverName.trim().toLowerCase();
-  if (role === "peer" && ["agy", "antigravity"].includes(driver)) {
+  if (driver === "antigravity") {
+    await writeAgyRoleAgent(root, role);
+    return {
+      ...environment,
+      env: {
+        ...environment.env,
+        OVERMIND_AGY_AGENT: agyAgentName(role),
+      },
+    };
+  }
+  if (role === "peer" && driver === "agy") {
     await writeAgyWebDenyHook(environment.roleHome);
     await writeAgyPeerAgent(environment.roleHome);
     // agy-acp hands these to every agy run. Headless agy cannot ask, so tools auto-approve;
@@ -442,9 +462,9 @@ const OPENCODE_WEB_TOOLS = ["websearch", "codesearch", "webfetch"];
 /** OpenCode permissions for the role; a denied tool is removed from the agent's toolset. */
 async function openCodeOverlay(role: DriverRole, configRoot: string) {
   const permission: Record<string, unknown> = { task: "deny" };
-  if (role === "supervisor")
+  if (role === "supervisor" || role === "watcher")
     Object.assign(permission, { edit: "deny", bash: "deny" });
-  if (role === "peer")
+  if (role === "peer" || role === "watcher")
     for (const tool of OPENCODE_WEB_TOOLS) permission[tool] = "deny";
   const denied = new SkillFilteringEngine().overlay(role).denied_skills;
   permission.skill = Object.fromEntries([
@@ -482,6 +502,28 @@ async function openCodeMcpServers(configRoot: string): Promise<string[]> {
 }
 
 const AGY_PEER_AGENT = "overmind-peer";
+/** Read-only inspection tools for Supervisor; MCP tools are attached automatically by agy acp. */
+const AGY_SUPERVISOR_TOOLS = [
+  "view_file",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "read_file",
+];
+/** Lead tools: workspace inspection, checks, web research; native sub-agents are omitted. */
+const AGY_LEAD_TOOLS = [
+  "view_file",
+  "list_dir",
+  "find_by_name",
+  "grep_search",
+  "read_file",
+  "write_file",
+  "edit_file",
+  "run_command",
+  "manage_task",
+  "search_web",
+  "read_url_content",
+];
 /** The Peer's whole toolset: no web search, no sub-agents; images come from generate_image. */
 const AGY_PEER_TOOLS = [
   "view_file",
@@ -496,24 +538,70 @@ const AGY_PEER_TOOLS = [
   "generate_image",
 ];
 
-/** A primary AGY agent limited to AGY_PEER_TOOLS, found in AGY's global config root. */
-async function writeAgyPeerAgent(roleHome: string): Promise<void> {
-  const directory = join(roleHome, ".gemini", "config", "agents");
+const AGY_ROLE_META: Record<
+  DriverRole,
+  { name: string; description: string; tools: readonly string[] }
+> = {
+  supervisor: {
+    name: "overmind-supervisor",
+    description: "Read-only Overmind Supervisor governing assigned Leads via Overmind MCP.",
+    tools: AGY_SUPERVISOR_TOOLS,
+  },
+  lead: {
+    name: "overmind-lead",
+    description: "Overmind Project Lead coordinating Peers in its workspace via Overmind MCP.",
+    tools: AGY_LEAD_TOOLS,
+  },
+  peer: {
+    name: AGY_PEER_AGENT,
+    description: "Overmind Peer that implements one bounded task.",
+    tools: AGY_PEER_TOOLS,
+  },
+  watcher: {
+    name: "overmind-watcher",
+    description: "Read-only Overmind Room Watcher auditing Lead and Peer workflow for the Supervisor.",
+    tools: AGY_SUPERVISOR_TOOLS,
+  },
+};
+
+export function agyAgentName(role: DriverRole): string {
+  return AGY_ROLE_META[role].name;
+}
+
+/**
+ * Writes the role's primary AGY agent definition into `<home>/.gemini/config/agents/`.
+ * AGY enforces the `tools:` allowlist at executor construction time and automatically
+ * exposes ACP-supplied MCP servers (`overmind`, `overmind_notebook`, `overmind_wake`).
+ */
+export async function writeAgyRoleAgent(
+  homeRoot: string,
+  role: DriverRole
+): Promise<string> {
+  assertRole(role);
+  const meta = AGY_ROLE_META[role];
+  const directory = join(homeRoot, ".gemini", "config", "agents");
   await mkdir(directory, { recursive: true });
   const frontmatter = [
     "---",
-    `name: ${AGY_PEER_AGENT}`,
-    "description: Overmind Peer that implements one bounded task.",
+    `name: ${meta.name}`,
+    `description: ${meta.description}`,
     "mainAgent: true",
     "subagent: false",
     "tools:",
-    ...AGY_PEER_TOOLS.map((tool) => `  - ${tool}`),
+    ...meta.tools.map((tool) => `  - ${tool}`),
     "---",
   ];
+  const target = join(directory, `${meta.name}.md`);
   await writeFile(
-    join(directory, `${AGY_PEER_AGENT}.md`),
-    `${frontmatter.join("\n")}\n\n${promptForRole("peer")}\n`
+    target,
+    `${frontmatter.join("\n")}\n\n${promptForRole(role)}\n`
   );
+  return target;
+}
+
+/** A primary AGY agent limited to AGY_PEER_TOOLS, found in AGY's global config root. */
+async function writeAgyPeerAgent(roleHome: string): Promise<void> {
+  await writeAgyRoleAgent(roleHome, "peer");
 }
 
 const AGY_WEB_DENY_HOOK = "overmind-peer-no-web";

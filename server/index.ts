@@ -16,6 +16,7 @@ import {
 } from "../shared/index.js";
 import { overmindSettings, profileBinding } from "../shared/settings.js";
 import {
+  auditRoom,
   controlStatus,
   embeddingModels,
   projectHistory,
@@ -26,10 +27,11 @@ import {
   testEmbedding,
   testJev,
 } from "../shared/control.js";
-import { roleForProvider } from "../shared/providers.js";
+import { OVERMIND_PROFILES, roleForProvider, type ProfileRole } from "../shared/providers.js";
 import { reviewableTurn } from "../shared/tasks.js";
 import { DriverRegistry } from "./adapters/index.js";
-import { DetectionMonitor } from "./detection.js";
+import { createAntigravitySeatProvider } from "./antigravity-provider.js";
+import { DetectionMonitor, detectBlockedHandback } from "./detection.js";
 import { DetectionLog } from "./detection-log.js";
 import { RepetitionTracker } from "./repetition.js";
 import { IntentStore } from "./intent-store.js";
@@ -56,25 +58,18 @@ import {
   CapabilityService,
   NOTEBOOK_SERVER,
   SUPERVISOR_WAKE_SERVER,
+  WATCHER_SERVER,
 } from "./capabilities.js";
-import {
-  COORDINATION_TOOLS,
-  Coordinator,
-  toolsForRole,
-} from "./coordination.js";
+import { COORDINATION_TOOLS, Coordinator, toolsForRole } from "./coordination.js";
 import { CausalNotebook, NOTEBOOK_TOOLS } from "./modules/causal_notebook.js";
-import { captureNotebookAlert } from "./notebook-capture.js";
+import { NotebookAlertBuffer } from "./notebook-capture.js";
 import { OVERMIND_EVENT_ALERT } from "./hybrid_sensor.js";
-import {
-  CREATION_TICKET_ENV,
-  CreationTickets,
-  loadSeat,
-  type Seat,
-} from "./policy.js";
+import { CREATION_TICKET_ENV, CreationTickets, loadSeat, type Seat } from "./policy.js";
 import { Relay } from "./relay.js";
 import { projectRoot, readTasks, recordTask } from "./project-history.js";
 import { REVIEW_STATUSES } from "./review.js";
 import { SeatStore } from "./seat-store.js";
+import { RoomWatcher, WATCHER_TOOL_NAMES, extractTouchedFiles } from "./watcher.js";
 
 const ROLE_KEY = "overmindRole";
 const NATIVE_SUBAGENT_KEY = "multi_agent_version";
@@ -84,9 +79,7 @@ function assertRoleIdentity(config: Parameters<typeof readRole>[0]): void {
   const aliasRole = roleForProvider(config.provider);
   const persisted = config.featureValues?.overmindRole;
   if (aliasRole && persisted && persisted !== aliasRole)
-    throw new Error(
-      "OVERMIND_ROLE_DENIED: provider and requested role disagree"
-    );
+    throw new Error("OVERMIND_ROLE_DENIED: provider and requested role disagree");
 }
 function readRole(config: {
   provider: string;
@@ -97,21 +90,19 @@ function readRole(config: {
     roleForProvider(config.provider) ??
     config.providerOptions?.[ROLE_KEY] ??
     config.featureValues?.[ROLE_KEY];
-  return value === "supervisor" || value === "lead" || value === "peer"
+  return value === "supervisor" || value === "lead" || value === "peer" || value === "watcher"
     ? value
     : null;
 }
-function readRoleFromEnv(
-  env: Record<string, string> | undefined
-): OvermindRole | null {
+function readRoleFromEnv(env: Record<string, string> | undefined): OvermindRole | null {
   const value = env?.OVERMIND_ROLE;
-  return value === "supervisor" || value === "lead" || value === "peer"
+  return value === "supervisor" || value === "lead" || value === "peer" || value === "watcher"
     ? value
     : null;
 }
 function roleHomeOptions(
   env: Record<string, string> | undefined,
-  featureValues?: Record<string, unknown>
+  featureValues?: Record<string, unknown>,
 ): { homeDirectory?: string } {
   const featureHome = featureValues?.overmindHomeRoot;
   if (typeof featureHome === "string") return { homeDirectory: featureHome };
@@ -124,6 +115,17 @@ function adapterForProvider(provider: string) {
 /** Preapprove the plugin's own tools; the daemon checks they ship in the same request. */
 function coordinationToolPolicy(role: OvermindRole, driver: string) {
   if (role === "peer" || !PREAPPROVAL_DRIVERS.has(driver)) return {};
+  if (role === "watcher") {
+    return {
+      toolPolicy: {
+        preapproved: WATCHER_TOOL_NAMES.map((tool) => ({
+          kind: "mcp" as const,
+          server: WATCHER_SERVER,
+          tool,
+        })),
+      },
+    };
+  }
   return {
     toolPolicy: {
       preapproved: [
@@ -157,24 +159,50 @@ export interface OvermindServerOptions {
   stateDirectory?: string;
 }
 
-export function createContribution(
-  options: OvermindServerOptions = {}
-): PluginServerContribution {
+export function createContribution(options: OvermindServerOptions = {}): PluginServerContribution {
   return (server: PluginServerContext) => {
-    const stateDirectory =
-      options.stateDirectory ?? join(homedir(), ".overmind", "paseo-plugin");
+    if (typeof server.registerProvider === "function") {
+      for (const role of Object.keys(OVERMIND_PROFILES) as ProfileRole[]) {
+        server.registerProvider(createAntigravitySeatProvider(role));
+      }
+    }
+    const stateDirectory = options.stateDirectory ?? join(homedir(), ".overmind", "paseo-plugin");
     const settings = server.registerSettings(overmindSettings);
     const runtime = new OvermindRuntime({ skillMatrix: DEFAULT_ROLE_SKILLS });
     const seats = new SeatStore(join(stateDirectory, "seats.json"));
-    const relay = new Relay(seats, join(stateDirectory, "relay.json"));
     const tickets = new CreationTickets();
-    const detectionLog = new DetectionLog(
-      join(stateDirectory, "detections.jsonl")
-    );
+    const detectionLog = new DetectionLog(join(stateDirectory, "detections.jsonl"));
     const repetition = new RepetitionTracker(seats);
-    const monitor = new DetectionMonitor({ log: detectionLog, repetition });
-    monitor.on(OVERMIND_EVENT_ALERT, (...args) =>
-      captureNotebookAlert(...args, stateDirectory)
+    const monitor = new DetectionMonitor({ log: detectionLog, seats, repetition });
+    const notebookAlerts = new NotebookAlertBuffer();
+    const intents = new IntentStore(join(stateDirectory, "intent.json"));
+    let roomWatcher: RoomWatcher;
+    const relay = new Relay(
+      seats,
+      join(stateDirectory, "relay.json"),
+      async (parentId, paseo) => {
+        const parent = (await paseo.agents.ref(parentId).refresh())?.agent;
+        if (parent?.workspaceId) {
+          await roomWatcher.onDualSeatConverged(parent.workspaceId, paseo, await currentSettings());
+        }
+      },
+    );
+    roomWatcher = new RoomWatcher({
+      seats,
+      relay,
+      tickets,
+      intents,
+      detections: detectionLog,
+      statePath: join(stateDirectory, "watcher-state.json"),
+      onFindingAlert: (source, turnId, alert, paseo) =>
+        monitor.recordWatcherFinding(source, turnId, alert, paseo),
+    });
+    monitor.on(OVERMIND_EVENT_ALERT, async (...args) =>
+      notebookAlerts.capture(
+        ...args,
+        stateDirectory,
+        (await currentSettings()).detection.threshold,
+      ),
     );
     let disposed = false;
     let capabilities: Promise<CapabilityService> | undefined;
@@ -189,37 +217,36 @@ export function createContribution(
           tickets,
           detections: detectionLog,
           repetition,
-          intents: new IntentStore(join(stateDirectory, "intent.json")),
+          intents,
           profiles: async () => seatProfiles(paseo, await currentSettings()),
-        })
+          auditRoom: async (workspaceId, reason) =>
+            roomWatcher.triggerAudit(workspaceId, reason, paseo, await currentSettings()),
+          onRoomResolved: (workspaceId) => roomWatcher.clearRoomFindings(workspaceId),
+        }),
+        notebookAlerts,
+        roomWatcher,
       );
       void capabilities.catch(() => {
         capabilities = undefined;
       });
       return capabilities;
     }
-    /** Lead and Peer creation spends a ticket issued for an authorized parent. */
+    /** Lead, Peer and Watcher creation spends a ticket issued for an authorized creator. */
     function consumeCreationTicket(
       role: OvermindRole | null,
-      requested: Record<string, string> | undefined
+      requested: Record<string, string> | undefined,
     ): Record<string, string> {
       const env = { ...requested };
       const ticket = env[CREATION_TICKET_ENV];
       delete env[CREATION_TICKET_ENV];
-      if (
-        (role === "lead" || role === "peer") &&
-        !tickets.consume(ticket, role)
-      )
+      if ((role === "lead" || role === "peer" || role === "watcher") && !tickets.consume(ticket, role))
         throw new Error(
-          "OVERMIND_ROLE_DENIED: create Leads with the Supervisor's Overmind tools and Peers with their Lead's"
+          "OVERMIND_ROLE_DENIED: create Leads with the Supervisor's Overmind tools and Peers with their Lead's",
         );
       return env;
     }
     /** Keep a Lead or Peer task in its project, where it outlives the agent. */
-    async function recordSeatTask(
-      paseo: PaseoApi,
-      agentId: string
-    ): Promise<void> {
+    async function recordSeatTask(paseo: PaseoApi, agentId: string): Promise<void> {
       const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
       const role = agent ? roleForProvider(agent.provider) : null;
       if (!agent?.workspaceId || (role !== "lead" && role !== "peer")) return;
@@ -243,11 +270,11 @@ export function createContribution(
       agent: PluginHookAgent,
       state: {
         status: "THINKING" | "IDLE";
-        task: "IN_PROGRESS" | "READY_FOR_REVIEW";
+        task: "IN_PROGRESS" | "READY_FOR_REVIEW" | "BLOCKED";
         turnId: string | null;
         outcome: string;
       },
-      before?: () => Promise<void>
+      before?: () => Promise<void>,
     ) {
       if (!roleForProvider(agent.provider)) return Promise.resolve();
       const write = (seatWrites.get(agent.id) ?? Promise.resolve())
@@ -256,20 +283,25 @@ export function createContribution(
           await before?.();
           const current = (await paseo.agents.ref(agent.id).refresh())?.agent;
           // A newer turn owns the seat; this event is stale.
-          if (current?.activeTurn && current.activeTurn.turnId !== state.turnId)
-            return undefined;
+          if (current?.activeTurn && current.activeTurn.turnId !== state.turnId) return undefined;
+          let task = state.task;
+          if (state.outcome === "completed") {
+            const timeline = await paseo.agents
+              .ref(agent.id)
+              .timeline.refetch({ direction: "tail", limit: 30 });
+            if (detectBlockedHandback(timeline.entries.map((entry) => entry.item)))
+              task = "BLOCKED";
+          }
           await seats.merge(agent.id, {
             "overmind.status": state.status,
-            "overmind.task.status": state.task,
+            "overmind.task.status": task,
             "overmind.turn.id": state.turnId ?? "",
             "overmind.turn.outcome": state.outcome,
             "overmind.turn.message_at": current?.lastUserMessageAt ?? "",
             "overmind.mailbox_count":
               state.outcome === "running"
                 ? ""
-                : String(
-                    monitor.pendingNotices(agent.id) + relay.pending(agent.id)
-                  ),
+                : String(monitor.pendingNotices(agent.id) + relay.pending(agent.id)),
           });
           await recordSeatTask(paseo, agent.id);
           return undefined;
@@ -285,9 +317,7 @@ export function createContribution(
     async function configuredBinding(provider: string, role: OvermindRole) {
       const binding = profileBinding(await currentSettings(), provider);
       if (!binding?.provider || !binding.model)
-        throw new Error(
-          `Chưa cấu hình đầy đủ Overmind ${role}. Mở Overmind Command → Settings.`
-        );
+        throw new Error(`Chưa cấu hình đầy đủ Overmind ${role}. Mở Overmind Command → Settings.`);
       return binding;
     }
     async function currentSettings() {
@@ -298,6 +328,7 @@ export function createContribution(
     function prepareModel(values: Awaited<ReturnType<typeof currentSettings>>) {
       if (
         !disposed &&
+        (values.detection.mode === "hybrid" || values.detection.mode === "semantic") &&
         values.detection.embedding.backend === "builtin" &&
         builtinEmbeddingStatus().status === "idle"
       )
@@ -347,13 +378,15 @@ export function createContribution(
             provider: agent.provider,
             cwd: agent.cwd,
             title: agent.title,
+            background: false,
+            metadata: {},
           },
           {
             status: "IDLE",
             task: "READY_FOR_REVIEW",
             turnId: tail.entries.at(-1)?.turnId ?? null,
             outcome: "completed",
-          }
+          },
         );
       }
     }
@@ -364,40 +397,36 @@ export function createContribution(
     server.handle(readImage, async ({ path }) => ({
       dataUri: await imageDataUri(path),
     }));
-    server.handle(
-      reviewTask,
-      async ({ agentId, turnId, decision, evidence }, { paseo }) => {
-        await seatWrites.get(agentId);
-        const target: Seat | null = await loadSeat(paseo, seats, agentId);
-        if (
-          !target ||
-          target.archivedAt ||
-          !target.role ||
-          reviewableTurn(target) !== turnId
-        )
-          throw new Error(
-            "Task changed or its turn is still running. Refresh and review the completed turn again."
-          );
-        const labels = {
-          "overmind.task.status": REVIEW_STATUSES.get(decision)!,
-          "overmind.review.turn_id": turnId,
-          "overmind.review.message_at": target.lastUserMessageAt ?? "",
-          "overmind.review.decision": decision,
-          "overmind.review.evidence": evidence.trim(),
-          "overmind.review.at": new Date().toISOString(),
-          "overmind.review.reviewer_kind": "human",
-          "overmind.review.reviewer_id": "",
-          "overmind.review.agreement_id": "",
-          "overmind.review.scope": "",
-          "overmind.review.checks": "",
-          "overmind.review.requested_change": "",
-          "overmind.review.human_context": "",
-        };
-        await seats.merge(agentId, labels);
-        await recordSeatTask(paseo, agentId).catch(() => undefined);
-        return { agentId, labels };
+    server.handle(reviewTask, async ({ agentId, turnId, decision, evidence }, { paseo }) => {
+      await seatWrites.get(agentId);
+      const target: Seat | null = await loadSeat(paseo, seats, agentId);
+      if (!target || target.archivedAt || !target.role || reviewableTurn(target) !== turnId)
+        throw new Error(
+          "Task changed or its turn is still running. Refresh and review the completed turn again.",
+        );
+      const labels = {
+        "overmind.task.status": REVIEW_STATUSES.get(decision)!,
+        "overmind.review.turn_id": turnId,
+        "overmind.review.message_at": target.lastUserMessageAt ?? "",
+        "overmind.review.decision": decision,
+        "overmind.review.evidence": evidence.trim(),
+        "overmind.review.at": new Date().toISOString(),
+        "overmind.review.reviewer_kind": "human",
+        "overmind.review.reviewer_id": "",
+        "overmind.review.agreement_id": "",
+        "overmind.review.scope": "",
+        "overmind.review.checks": "",
+        "overmind.review.requested_change": "",
+        "overmind.review.human_context": "",
+      };
+      await seats.merge(agentId, labels);
+      if (decision === "accepted") {
+        await repetition.resolve(target.id, target.workspaceId, target.role, target.labels);
+        roomWatcher.clearRoomFindings(target.workspaceId);
       }
-    );
+      await recordSeatTask(paseo, agentId).catch(() => undefined);
+      return { agentId, labels };
+    });
     server.handle(controlStatus, async (_input, { paseo }) => {
       reconcileOnce(paseo);
       const values = await currentSettings();
@@ -443,9 +472,7 @@ export function createContribution(
                 protocolCandidate: entry.protocol_candidate,
                 evidenceCount: entry.evidence.length,
               }))
-              .sort((left, right) =>
-                right.timestamp.localeCompare(left.timestamp)
-              ),
+              .sort((left, right) => right.timestamp.localeCompare(left.timestamp)),
           });
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
@@ -459,9 +486,16 @@ export function createContribution(
       await configureEmbeddingRuntime(paseo);
       return checkEmbedding(input);
     });
-    server.handle(embeddingModels, async ({ baseUrl }) =>
-      listEmbeddingModels(baseUrl)
-    );
+    server.handle(embeddingModels, async ({ baseUrl }) => listEmbeddingModels(baseUrl));
+    server.handle(auditRoom, async ({ workspaceId, reason }, { paseo }) => {
+      reconcileOnce(paseo);
+      return roomWatcher.triggerAudit(
+        workspaceId,
+        reason ?? "manual-audit",
+        paseo,
+        await currentSettings(),
+      );
+    });
     const cleanups = [
       settings.subscribe((state) => {
         if (state.status === "ready") prepareModel(state.values);
@@ -472,9 +506,7 @@ export function createContribution(
         const aliasRole = roleForProvider(request.config.provider);
         assertRoleIdentity(request.config);
         const env = consumeCreationTicket(aliasRole, request.env);
-        const binding = aliasRole
-          ? await configuredBinding(request.config.provider, role)
-          : null;
+        const binding = aliasRole ? await configuredBinding(request.config.provider, role) : null;
         const source = binding?.provider ?? request.config.provider;
         const driver = await resolveDriver(paseo, source);
         const roleEnv = await adapterForProvider(driver).buildSpawnEnv(role, {
@@ -494,9 +526,7 @@ export function createContribution(
           env: {
             ...env,
             ...roleEnv,
-            ...(prepared.capabilityId
-              ? { [CAPABILITY_ENV]: prepared.capabilityId }
-              : {}),
+            ...(prepared.capabilityId ? { [CAPABILITY_ENV]: prepared.capabilityId } : {}),
           },
           config: {
             ...request.config,
@@ -505,15 +535,11 @@ export function createContribution(
                   model: binding.model,
                   // An effort the creator asked for outranks the profile default.
                   thinkingOptionId:
-                    request.config.thinkingOptionId ||
-                    binding.thinkingOptionId ||
-                    undefined,
+                    request.config.thinkingOptionId || binding.thinkingOptionId || undefined,
                   ...(binding.modeId ? { modeId: binding.modeId } : {}),
                 }
               : {}),
-            providerOptions: Object.keys(providerOptions).length
-              ? providerOptions
-              : undefined,
+            providerOptions: Object.keys(providerOptions).length ? providerOptions : undefined,
             mcpServers: prepared.mcpServers,
             ...(aliasRole ? coordinationToolPolicy(role, driver) : {}),
             featureValues: {
@@ -523,7 +549,7 @@ export function createContribution(
                 : {}),
               [ROLE_KEY]: role,
               overmindDriver: driver,
-              [NATIVE_SUBAGENT_KEY]: role === "peer" ? "disabled" : "paseo",
+              [NATIVE_SUBAGENT_KEY]: role === "peer" || role === "watcher" ? "disabled" : "paseo",
             },
             systemPrompt: request.config.systemPrompt
               ? `${request.config.systemPrompt}\n\n${rolePrompt(role)}`
@@ -540,16 +566,13 @@ export function createContribution(
         if (!role) return request;
         // A removed Peer kind's profile still resolves through its `extends`.
         const source = aliasRole
-          ? profileBinding(await currentSettings(), request.provider)
-              ?.provider ?? request.provider
+          ? (profileBinding(await currentSettings(), request.provider)?.provider ??
+            request.provider)
           : request.provider;
         const driver = await resolveDriver(paseo, source);
         const capability = request.env[CAPABILITY_ENV];
         // Resumed seats reach the persisted endpoint, so it must listen before they run.
-        const service =
-          aliasRole === "peer" || !aliasRole
-            ? null
-            : await capabilityService(paseo);
+        const service = aliasRole === "peer" || !aliasRole ? null : await capabilityService(paseo);
         // A new seat binds its grant once; a resumed seat keeps the persisted binding.
         if (service && capability)
           await service.bind(capability, {
@@ -566,9 +589,7 @@ export function createContribution(
           request.mcpServers !== null
             ? {
                 ...request.mcpServers,
-                [SUPERVISOR_WAKE_SERVER]: service.supervisorWakeServer(
-                  request.agentId
-                ),
+                [SUPERVISOR_WAKE_SERVER]: service.supervisorWakeServer(request.agentId),
               }
             : undefined;
         const wake = mcpServers?.[SUPERVISOR_WAKE_SERVER];
@@ -606,7 +627,7 @@ export function createContribution(
         runtime.beginTurn(agent.id);
         // After a plugin reload, live seats find their endpoint again at the next turn.
         const role = roleForProvider(agent.provider);
-        if (role === "supervisor" || role === "lead")
+        if (role === "supervisor" || role === "lead" || role === "watcher")
           void capabilityService(paseo).catch(() => undefined);
         void writeSeat(paseo, agent, {
           status: "THINKING",
@@ -615,53 +636,56 @@ export function createContribution(
           outcome: "running",
         });
         void currentSettings()
-          .then((values) => monitor.onTurnStarted(agent, turnId, paseo, values))
+          .then((values) => {
+            roomWatcher.onTurnStarted(agent, paseo, values);
+            return monitor.onTurnStarted(agent, turnId, paseo, values);
+          })
           .catch(() => undefined);
       }),
-      server.on(
-        "agent.turn_ended",
-        async ({ agent, turnId, outcome }, { paseo }) => {
-          runtime.endTurn(agent.id);
-          await writeSeat(
-            paseo,
-            agent,
-            {
-              status: "IDLE",
-              turnId,
-              outcome: outcome.kind,
-              // A failed or canceled turn leaves the seat's work unfinished.
-              task:
-                outcome.kind === "completed"
-                  ? "READY_FOR_REVIEW"
-                  : "IN_PROGRESS",
-            },
-            async () =>
-              monitor.onTurnEnded(
-                agent,
-                turnId,
-                outcome,
-                paseo,
-                await currentSettings()
-              )
-          );
-          await relay.onTurnEnded(paseo, agent, outcome).catch(() => undefined);
+      server.on("agent.turn_ended", async ({ agent, turnId, outcome }, { paseo }) => {
+        runtime.endTurn(agent.id);
+        const values = await currentSettings().catch(() => null);
+        const role = roleForProvider(agent.provider);
+        let blockedHandback = false;
+        let touchedFiles: string[] = [];
+        if ((role === "lead" || role === "peer") && values?.detection.mode === "watcher") {
+          const tail = await paseo.agents
+            .ref(agent.id)
+            .timeline.refetch({ direction: "tail", limit: 30 })
+            .catch(() => null);
+          if (tail) {
+            const items = tail.entries.map((entry) => entry.item);
+            blockedHandback = Boolean(detectBlockedHandback(items));
+            if (role === "peer") touchedFiles = extractTouchedFiles(items);
+          }
         }
-      ),
-      server.on(
-        "agent.permission_requested",
-        async ({ agent, request }, { paseo }) => {
-          if (
-            roleForProvider(agent.provider) !== "peer" ||
-            request.kind !== "question"
-          )
-            return;
-          const leadId = agent.parentAgentId;
-          if (!leadId) return;
-          await relay
-            .notifyPeerQuestion(paseo, agent.id, leadId, request)
+        await writeSeat(
+          paseo,
+          agent,
+          {
+            status: "IDLE",
+            turnId,
+            outcome: outcome.kind,
+            // A failed or canceled turn leaves the seat's work unfinished.
+            task: outcome.kind === "completed" ? "READY_FOR_REVIEW" : "BLOCKED",
+          },
+          async () => {
+            if (values) await monitor.onTurnEnded(agent, turnId, outcome, paseo, values);
+          },
+        );
+        await relay.onTurnEnded(paseo, agent, outcome).catch(() => undefined);
+        if (values) {
+          await roomWatcher
+            .onTurnEnded(agent, turnId, outcome, paseo, values, { blockedHandback, touchedFiles })
             .catch(() => undefined);
         }
-      ),
+      }),
+      server.on("agent.permission_requested", async ({ agent, request }, { paseo }) => {
+        if (roleForProvider(agent.provider) !== "peer" || request.kind !== "question") return;
+        const leadId = agent.parentAgentId;
+        if (!leadId) return;
+        await relay.notifyPeerQuestion(paseo, agent.id, leadId, request).catch(() => undefined);
+      }),
       server.on("agent.permission_resolved", ({ agent, requestId }) => {
         relay.clearPeerQuestion(agent.id, requestId);
       }),
@@ -669,6 +693,7 @@ export function createContribution(
         await seatWrites.get(agent.id);
         await recordSeatTask(paseo, agent.id).catch(() => undefined);
         await relay.onArchived(paseo, agent).catch(() => undefined);
+        await roomWatcher.onArchived(agent, paseo).catch(() => undefined);
       }),
       server.on("agent.closed", ({ agent }) => {
         runtime.close(agent.id);
@@ -679,12 +704,18 @@ export function createContribution(
       disposed = true;
       for (const cleanup of cleanups) cleanup();
       await Promise.allSettled(seatWrites.values());
+      roomWatcher.dispose();
+      await roomWatcher.flushState();
       monitor.dispose();
       await monitor.drain();
-      void disposeEmbedding();
-      runtime.dispose();
-      await (await capabilities?.catch(() => undefined))?.close();
-      await seats.flush();
+      try {
+        await notebookAlerts.close();
+      } finally {
+        void disposeEmbedding();
+        runtime.dispose();
+        await (await capabilities?.catch(() => undefined))?.close();
+        await seats.flush();
+      }
     };
   };
 }

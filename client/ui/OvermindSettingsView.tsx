@@ -47,13 +47,15 @@ const SLOT_LABELS = {
   supervisor: "Overmind Supervisor",
   lead: "Overmind Lead",
   peer: "Overmind Peer",
+  watcher: "Overmind Watcher",
   scout: "Scout",
   preview: "Preview provider",
 };
 const MODE_OPTIONS = [
-  { label: "Regex + ngữ nghĩa", value: "hybrid" },
-  { label: "Chỉ regex", value: "regex" },
-  { label: "Chỉ ngữ nghĩa", value: "semantic" },
+  { label: "Room Watcher + Structural (khuyến nghị)", value: "watcher" },
+  { label: "Regex + ngữ nghĩa (cũ)", value: "hybrid" },
+  { label: "Chỉ regex (cũ)", value: "regex" },
+  { label: "Chỉ ngữ nghĩa (cũ)", value: "semantic" },
   { label: "Tắt", value: "off" },
 ];
 const BACKEND_OPTIONS = [
@@ -536,8 +538,8 @@ function ProvidersSection({ state, model, theme }: FormSectionProps) {
         <SlotEditor key={slot} slot={slot} model={model} state={state} theme={theme} />
       ))}
       <Text style={{ color: theme.colors.foregroundMuted }}>
-        Antigravity dùng cho Peer qua provider ACP agy-acp (provider plugin antigravity không làm
-        profile được trên Paseo 0.13).
+        Antigravity (agy acp) được hỗ trợ trực tiếp cho Supervisor, Lead, Peer và Watcher trên Paseo
+        ≥ 0.21; provider ACP agy-acp cũ vẫn dùng được cho Peer.
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted }}>
         Scout và Preview lưu lựa chọn provider/model; luồng thực thi riêng cho hai vai trò này chưa
@@ -557,21 +559,22 @@ function ProvidersSection({ state, model, theme }: FormSectionProps) {
   );
 }
 function DetectorSection({ state, model, theme }: FormSectionProps) {
-  const semantic =
-    state.values.detection.mode === "hybrid" || state.values.detection.mode === "semantic";
+  const mode = state.values.detection.mode;
+  const watcher = mode === "watcher";
+  const semantic = mode === "hybrid" || mode === "semantic";
   return (
     <SettingsSection title="Phát hiện bất thường">
       <SettingsCard>
         <SettingsSelect
           label="Phương pháp"
-          value={state.values.detection.mode}
+          value={mode}
           options={MODE_OPTIONS}
           disabled={state.saving}
-          onValueChange={(mode) =>
-            model.patchDetection({ mode: mode as ReadyState["values"]["detection"]["mode"] })
+          onValueChange={(nextMode) =>
+            model.patchDetection({ mode: nextMode as ReadyState["values"]["detection"]["mode"] })
           }
         />
-        {state.values.detection.mode === "regex" || state.values.detection.mode === "hybrid" ? (
+        {mode === "regex" || mode === "hybrid" ? (
           <SettingsSwitch
             label="Dùng regex mặc định"
             value={state.values.detection.includeDefaults}
@@ -580,7 +583,30 @@ function DetectorSection({ state, model, theme }: FormSectionProps) {
           />
         ) : null}
       </SettingsCard>
-      {state.values.detection.mode === "regex" || state.values.detection.mode === "hybrid" ? (
+      {watcher ? (
+        <>
+          <Text style={{ color: theme.colors.foregroundMuted }}>
+            Chế độ Room Watcher tắt Regex và MiniLM; chỉ giữ các kiểm tra cấu trúc (turn-failed,
+            unverified-claim, blocked-handback) và đánh thức seat Overmind Watcher (chỉ đọc) theo
+            từng workspace khi có delta mới hoặc mốc quan trọng để báo 1 chiều lên Supervisor.
+          </Text>
+          <SettingsCard>
+            <SettingsInput
+              label="Số turn Lead/Peer mỗi lần soi (1–20)"
+              initialValue={state.numbers.turnBatchSize}
+              disabled={state.saving}
+              onChangeText={(value) => model.setNumber("turnBatchSize", value)}
+            />
+            <SettingsInput
+              label="Watchdog cảnh báo kẹt sau (phút, 1–120)"
+              initialValue={state.numbers.staleMinutes}
+              disabled={state.saving}
+              onChangeText={(value) => model.setNumber("staleMinutes", value)}
+            />
+          </SettingsCard>
+        </>
+      ) : null}
+      {mode === "regex" || mode === "hybrid" ? (
         <>
           <Text style={{ color: theme.colors.foregroundMuted }}>
             Regex mặc định: {DEFAULT_REGEX_RULES.map((rule) => rule.name).join(", ")}. Ở chế độ

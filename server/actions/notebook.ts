@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { NotebookAlertBuffer } from "../notebook-capture.js";
 import {
   CausalNotebook,
   CausalObservationSchema,
@@ -15,7 +16,9 @@ export const NotebookReadSchema = NotebookScopeSchema.extend({
   anti_pattern: z.string().optional(),
   keyword: z.string().optional(),
 });
-export const NotebookWriteSchema = CausalObservationSchema;
+export const NotebookWriteSchema = CausalObservationSchema.describe(
+  "Confirm a product-relevant causal anomaly. Reuse the alert's workspace_id, session_id, alert_id and triggerKey. Observation/mechanism: at most 2 sentences each; impact: 1 sentence; recommendation: at most 2 action bullets; total evidence: 300 characters / 5 lines. Protocol candidates require confirmed recurrence.",
+);
 export const NotebookProposeSchema = NotebookScopeSchema.extend({
   anti_pattern: z.string().min(1),
 });
@@ -94,6 +97,7 @@ export async function proposeProtocol(
 export function createNotebookActions(
   resolveProjectRoot: (workspaceId: string) => Promise<string>,
   stateDirectory: string,
+  alerts?: NotebookAlertBuffer,
 ) {
   return new Map(
     NOTEBOOK_TOOLS.map((name) => [
@@ -103,8 +107,12 @@ export function createNotebookActions(
         const input = NOTEBOOK_ACTION_SCHEMAS[name].parse(raw);
         const cwd = await resolveProjectRoot(input.workspace_id);
         const notebook = new CausalNotebook(cwd, stateDirectory);
-        if (name === "causal_notebook_write")
-          return notebook.write(principal, NotebookWriteSchema.parse(input));
+        if (name === "causal_notebook_write") {
+          const value = NotebookWriteSchema.parse(input);
+          return alerts
+            ? alerts.confirm(notebook, principal, value)
+            : notebook.write(principal, value);
+        }
         if (name === "causal_notebook_read") {
           const { anti_pattern, keyword } = NotebookReadSchema.parse(input);
           return notebook.read(principal, { anti_pattern, keyword });

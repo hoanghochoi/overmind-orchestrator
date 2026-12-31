@@ -80,19 +80,19 @@ after reloading the plugin, then run Settings → sync so the profiles carry
 `paseoTools.enabled=false`. Provider selection and authentication remain
 host-owned; role-home authentication must be provisioned on the host.
 
-Open Settings from the Overmind Command header to select providers, models, thinking levels and, for Supervisor, Lead and Peer, a permission mode from the provider's own modes. The mode applies when Overmind creates the seat; an empty choice keeps the provider default. Provider model pickers support search and scrolling. Profile publishing currently supports Claude, Codex, OpenCode and Pi; Scout and Preview accept other available providers, including Antigravity, but their dedicated execution workflows are not connected yet. Settings apply to new agents.
+Open Settings from the Overmind Command header to select providers, models, thinking levels and, for Supervisor, Lead and Peer, a permission mode from the provider's own modes. The mode applies when Overmind creates the seat; an empty choice keeps the provider default. Provider model pickers support search and scrolling. Profile publishing supports Claude, Codex, OpenCode, Pi and Antigravity (`agy acp`); Scout and Preview accept other available providers, though their dedicated execution workflows are not connected yet. Settings apply to new agents.
 
 There is one Peer profile. The Lead passes an `effort` to `create_agent` or `dual_seat`; it must be a thinking level the Peer's model offers. Profiles left from the removed Peer kinds (`overmind-peer-<kind>`) are disabled on the next registration; their live seats are still Peers.
 
-Paseo 0.13 rejects a profile that extends a plugin provider, so the `antigravity` plugin provider cannot back a seat. An ACP provider can: one whose command is `agy-acp` is treated as the Antigravity driver, and it is accepted for Peers only, since AGY offers no read-only mode for a Supervisor.
+Paseo rejects a profile that `extends` a plugin provider, so Overmind registers each seat ID (`overmind-supervisor`, `overmind-lead`, `overmind-peer`) as an ACP plugin provider backed by native `agy acp --agent <seat-id>` (`requiresConfiguration: true`). Selecting `antigravity` publishes an override without `extends`, activating that ACP provider with full HTTP MCP forwarding, per-model thinking options and native modes; selecting Codex, Claude, OpenCode or Pi sets `extends`, which shadows the plugin provider. Legacy `agy-acp` ACP providers remain accepted for Peers only.
 
-Role limits per provider: Codex takes them from the role's `config.toml`, Claude from the profile's `disallowedTools`. OpenCode keeps the owner's config, since a config dir would drop its providers and models, and gets the limits merged on top through `OPENCODE_CONFIG_CONTENT`: `task` denied for every role, edit and bash for the Supervisor, `websearch`/`codesearch`/`webfetch` for the Peer, plus the role's denied skills and, outside the Lead, MCP servers beyond the allowlist. An Antigravity Peer runs with its role home as HOME, where Overmind writes a primary agent `overmind-peer` whose tool list leaves out web search and sub-agents and includes `generate_image`; `AGY_EXTRA_ARGS` makes agy-acp select it. Headless AGY cannot ask for permission, so that variable also passes `--dangerously-skip-permissions`. A `PreToolUse` hook in the same home denies `search_web`, `read_url_content`, `define_subagent` and `manage_subagents` as a second line. In print mode AGY can end the turn before its built-in image-generator sub-agent finishes, which is why the Peer calls `generate_image` itself.
+Role limits per provider: Codex takes them from the role's `config.toml`, Claude from the profile's `disallowedTools`. OpenCode keeps the owner's config, since a config dir would drop its providers and models, and gets the limits merged on top through `OPENCODE_CONFIG_CONTENT`: `task` denied for every role, edit and bash for the Supervisor, `websearch`/`codesearch`/`webfetch` for the Peer, plus the role's denied skills and, outside the Lead, MCP servers beyond the allowlist. Native Antigravity seats (`antigravity`) keep the owner's home so Google OAuth stays intact, and enforce role limits through primary agents written to `~/.gemini/config/agents/overmind-<role>.md` (`overmind-supervisor` is strictly read-only, `overmind-lead` omits native sub-agents, `overmind-peer` omits web search and sub-agents while keeping `generate_image`); `agy acp` attaches ACP-supplied MCP servers automatically. Legacy `agy-acp` Peers still isolate via role home, `AGY_EXTRA_ARGS` and a `PreToolUse` hook.
 
-The anomaly sensor watches Lead and Peer output; a Supervisor has no Overmind role above it to receive alerts. Every signal names a workflow anti-pattern: loss of momentum, repeated local patches, moving scope, weak verification, authority gradient, framing capture, attention dilution, or workflow hazard. Regex rules name statements that work is stuck or off course (blocked, cannot proceed, repeated failure, giving up, scope collision, explicit stop, and Vietnamese equivalents); they never match bare connectives such as "but". In the default regex + semantic mode a regex hit is only a candidate: the matched sentences are scored against the reference sentences, and only a score at or above the threshold becomes an alert. Each built-in reference belongs to an anti-pattern, so a semantic-only alert names the closest one. Weak verification is also detected structurally: a turn that claims the work is fixed, done or passing while running no test, type check, lint or build. JEV, when enabled, runs on confirmed alerts only. If the semantic model is unavailable, a regex hit still alerts and says it was not scored. Regex-only mode alerts on any rule match; semantic-only mode skips regex. Alerts are written to the source timeline and sent up one level through a turn-boundary mailbox: a Lead's alert goes to its Supervisor, a Peer's alert goes to its Lead, and a busy recipient keeps the alert queued until it is idle. An alert asks the recipient to decide whether to intervene; it never steers or stops a running agent.
+The anomaly sensor watches Lead and Peer output; Supervisor and Watcher are never audited by the sensor. In the recommended `watcher` mode, Regex and MiniLM are turned off while 0-token structural hard-guards (`turn-failed`, `unverified-claim`, `blocked-handback`, `contract_lock`) remain active alongside a lazy per-workspace read-only `overmind-watcher` seat. Each active workspace acts as a room: the Watcher wakes on event-driven triggers (after a batch of Lead/Peer turns, default 3; immediately on `READY_FOR_REVIEW`, `BLOCKED` handback, `dual_seat` convergence, or two Peers modifying the same file; or after a stall watchdog, default 15 minutes — with 0 wakes while the room is idle), reads only the delta since its last audit via `room_snapshot` and `room_read_evidence`, checks the workflow against `LAW.md`, `ANTIPATTERNS.md` and project rules, and reports concrete evidence-backed findings one-way to the Supervisor via `report_room_finding` (deduplicated, turn-boundary mailbox, never messaging Lead or Peer). Archiving the last Lead in a room automatically archives its Watcher. Legacy `hybrid`, `regex`, and `semantic` modes remain selectable when a Watcher seat is not configured. Every signal names a workflow anti-pattern: loss of momentum, repeated local patches, moving scope, weak verification, authority gradient, framing capture, attention dilution, or workflow hazard. Regex rules name statements that work is stuck or off course (blocked, cannot proceed, repeated failure, giving up, scope collision, explicit stop, and Vietnamese equivalents); they never match bare connectives such as "but". In the legacy regex + semantic mode a regex hit is only a candidate: the matched sentences are scored against the reference sentences, and only a score at or above the threshold becomes an alert. Each built-in reference belongs to an anti-pattern, so a semantic-only alert names the closest one. Weak verification is also detected structurally: a turn that claims the work is fixed, done or passing while running no test, type check, lint or build. JEV, when enabled, runs on confirmed alerts only. If the semantic model is unavailable, a regex hit still alerts and says it was not scored. Regex-only mode alerts on any rule match; semantic-only mode skips regex. Alerts are written to the source timeline and sent up one level through a turn-boundary mailbox: a Lead's alert goes to its Supervisor, a Peer's alert goes to its Lead, and a busy recipient keeps the alert queued until it is idle. An alert asks the recipient to decide whether to intervene; it never steers or stops a running agent.
 
 ## Repetition without progress
 
-Overmind counts consecutive turns of the same agent that show the same anti-pattern; a turn without it is progress and resets the count. On the third consecutive turn the owning role (a Peer's Lead, a Lead's Supervisor) is told to change direction, with the evidence from each turn, and a stalled Peer is also reported to the Supervisor. Until a new approach is stated, the Overmind tools reject `send_agent_prompt` to that agent unless it carries `newApproach`, which is appended to the prompt and gives the anti-pattern a fresh count. The escalation is shown on the agent card and survives plugin reloads in the seat state. A Human prompt is not gated. The plugin never stops or cancels the agent itself.
+Overmind counts unresolved anti-patterns per stable `overmind.task.lane`, workspace and role, so replacing an agent or candidate does not reset the budget. Legacy agents without a lane keep the per-agent consecutive-turn behavior. On the third failed attempt the owning role is told to change direction, with evidence from each attempt, and a stalled Peer is also reported to the Supervisor. Until the Supervisor states a different `newApproach`, the Overmind tools reject another dispatch or replacement in that lane. Exact repetition of the previous approach is rejected; deciding whether a new description represents a real change remains the Supervisor's responsibility. A successful Supervisor review clears the lane budget. Escalations survive plugin reloads in seat state. Preserve the lane label across replacements; renaming it creates a separate budget. A Human prompt is not gated. The plugin never stops or cancels the agent itself.
 
 Every candidate, including those the semantic check rejected, is appended to `~/.overmind/paseo-plugin/detections.jsonl` (the last 2,000 entries are kept). There is no review UI: when the owner asks, the Supervisor reads it with the read-only `sensor_log` tool (per-rule hit and confirmation counts, recent candidates, filters by agent, rule or confirmation) and recommends rule or threshold changes.
 
@@ -133,8 +133,8 @@ card shows `DUAL · chờ n/2` while it waits.
 
 ## Task acceptance
 
-A completed turn becomes `READY_FOR_REVIEW`; failed or canceled work remains
-`IN_PROGRESS`. The Supervisor accepts its assigned Lead's stable handback against
+A completed turn becomes `READY_FOR_REVIEW`; failed, canceled, or explicit `BLOCKED`/`NO-GO`
+handbacks become `BLOCKED`. The Supervisor accepts its assigned Lead's stable handback against
 scope and acceptance criteria already agreed in Human brainstorming. It gathers
 missing evidence or reopens unmet work within that scope without asking for
 repeat Human approval. Lead and Peer cannot self-accept through the review tool;
@@ -216,16 +216,28 @@ bindings and the local port survive reload in
 runtime using the same state directory before starting a replacement. The state
 directory is the trust boundary: an agent that reads it can impersonate any seat.
 
-The existing `OVERMIND_EVENT_ALERT` sensor event captures Tier-1/Tier-2 scores,
-recent quotes, tool output and provider-published reasoning summaries. It uses
-the source agent's actual Supervisor ancestry, including another project. Paseo's
-`agent.turn_ended` hook supplies the turn-boundary capture; there is no native
-`onTurnBoundary` EventBus hook. Sensor entries start as unconfirmed hypotheses,
-with `protocol_candidate=false`. A later boundary refresh preserves Supervisor
-analysis and protocol decisions for the same alert. The Supervisor promotes a reviewed
-entry by writing it again with the same `alert_id`, its mechanism and
-`protocol_candidate=true`; only promoted entries count toward a proposal.
-Repetition (`structural`) alerts carry `tier: null`, since neither sensor tier fired.
+The `OVERMIND_EVENT_ALERT` sensor event sends raw signals to an ephemeral buffer while
+Lead/Supervisor notices continue immediately. Only known causal anti-patterns qualify;
+semantic/hybrid scores must meet both 0.80 and the configured sensor threshold. Encoder
+fallbacks, routine transitions and provider/transport failures do not auto-write the Notebook.
+The buffer holds at most 200 triggers, expires inactive items after 30 minutes, and coalesces
+recurring signals in fixed 30-second windows. Single occurrences remain ephemeral unless
+the Supervisor confirms them. Qualified pending recurrences flush on plugin shutdown.
+
+Entries aggregate within a workspace/session by `triggerKey`; Supervisor writes can also
+match a causal mechanism. Repeated delivery of one alert does not increase `occurrence_count`.
+Each entry keeps the latest 20 occurrence IDs/timestamps; the live buffer remembers 200
+delivery IDs per trigger. Very old replays outside those windows may count again. The
+Supervisor confirms through `causal_notebook_write` using the source workspace/session,
+`alert_id` and `triggerKey` from the notice's Notebook review context. Its diagnosis survives
+later automatic updates. A protocol candidate requires two occurrences and explicit
+Supervisor causal review; protocol proposals still require two distinct sessions.
+
+New writes allow at most two sentences/600 characters each for observation and mechanism,
+one sentence/300 characters for impact, two action bullets/400 characters for recommendation,
+and 300 characters across five lines of evidence. Metadata is capped at 2,000 characters;
+use source references instead of transcripts. Oversized manual writes are rejected, and
+automatic evidence is truncated. Existing snapshots remain readable without migration or cleanup.
 
 The Overmind Command screen has a read-only notebook list for every project, so
 the owner can review entries without running a Supervisor session or any live seat. It reads the same file the MCP actions write, bypassing the Supervisor
@@ -241,4 +253,4 @@ The default semantic model is all-MiniLM-L6-v2 int8 on the host CPU. On first st
 
 JEV is a TypeSafe structured evaluator, separate from coding providers. Test verifies the API key and evaluates a synthetic sample. Automatic JEV review is off by default. Enabling it sends the latest objective, bounded agent output and detected signals to `api.typesafe.ai` when a candidate alert is found. Confidence and choice probability have independent thresholds. API keys stay in host-scoped plugin settings and are masked in the form.
 
-Requires Paseo 0.13.2 or newer with plugins enabled. Plugins run as trusted code on the host. The plugin uses the provider accounts already configured in Paseo.
+Requires Paseo 0.21.0 or newer with plugins enabled. Plugins run as trusted code on the host. The plugin uses the provider accounts already configured in Paseo.

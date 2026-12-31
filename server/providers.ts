@@ -1,13 +1,17 @@
+import { homedir } from "node:os";
 import type { PaseoApi } from "@getpaseo/client";
 import { ProviderOverrideSchema, type ProviderOverride } from "@getpaseo/protocol/provider-config";
 import { OVERMIND_PROFILES, PEER_KIND_PREFIX, type ProfileRole } from "../shared/providers.js";
 import type { OvermindSettings, RoleBinding } from "../shared/settings.js";
 import type { ProfileStatus } from "../shared/control.js";
+import { writeAgyRoleAgent } from "./adapters/role-environment.js";
 
 const NATIVE_BASES = new Set(["claude", "codex", "copilot", "opencode", "pi", "omp", "acp"]);
+/** Plugin providers Overmind backs directly via its own ACP plugin provider registrations. */
+const PLUGIN_ACP_SOURCES = new Set(["antigravity"]);
 const OWNER = "paseo-plugin-overmind";
-const ROLES = ["supervisor", "lead", "peer"] as const;
-const ENFORCED_DRIVERS = new Set(["claude", "codex", "opencode", "pi", "agy"]);
+const ROLES = ["supervisor", "lead", "peer", "watcher"] as const;
+const ENFORCED_DRIVERS = new Set(["claude", "codex", "opencode", "pi", "agy", "antigravity"]);
 // Seats coordinate only through the plugin's checked Overmind tools, never the raw Paseo tools.
 const SEAT_PASEO_TOOLS = { enabled: false };
 // Claude's native sub-agent tools; every child must be a real Paseo agent.
@@ -24,7 +28,7 @@ function enforcedOverrides(
   baseId: string,
   base: ProviderOverride,
 ): Pick<ProviderOverride, "options" | "disallowedTools"> {
-  if (baseId === "codex" && role === "supervisor")
+  if (baseId === "codex" && (role === "supervisor" || role === "watcher"))
     return { options: { ...base.options, sandbox_mode: "read-only" } };
   if (baseId === "claude")
     return {
@@ -32,7 +36,7 @@ function enforcedOverrides(
         ...new Set([
           ...(base.disallowedTools ?? []),
           ...CLAUDE_SUBAGENT_TOOLS,
-          ...(role === "supervisor" ? CLAUDE_WRITE_TOOLS : []),
+          ...(role === "supervisor" || role === "watcher" ? CLAUDE_WRITE_TOOLS : []),
         ]),
       ],
     };
@@ -57,6 +61,7 @@ export function enforcedProviderOptions(
 }
 
 function isEnforced(role: ProfileRole, entry: ProviderOverride): boolean {
+  if (PLUGIN_ACP_SOURCES.has(entry.env?.OVERMIND_SOURCE_PROVIDER ?? "")) return !entry.extends;
   const baseId = entry.extends ?? "";
   const wanted = enforcedOverrides(role, baseId, {});
   if (wanted.options?.sandbox_mode && entry.options?.sandbox_mode !== wanted.options.sandbox_mode)
@@ -69,7 +74,14 @@ function isEnforced(role: ProfileRole, entry: ProviderOverride): boolean {
  * Such a profile is removed first and registered again from the new source.
  */
 function hasStaleOverrides(current: ProviderOverride, base: ProviderOverride): boolean {
-  for (const key of ["command", "options", "params", "disallowedTools", "paseoTools"] as const)
+  for (const key of [
+    "extends",
+    "command",
+    "options",
+    "params",
+    "disallowedTools",
+    "paseoTools",
+  ] as const)
     if (current[key] !== undefined && JSON.stringify(current[key]) !== JSON.stringify(base[key]))
       return true;
   return Object.keys(current.env ?? {}).some(
@@ -111,22 +123,23 @@ function driverOf(baseId: string, base: ProviderOverride): string {
   return baseId === "acp" && /^agy-acp(?:\.exe)?$/iu.test(program) ? "agy" : baseId;
 }
 
-function assertNativeBase(
+function assertSupportedSource(
   role: ProfileRole,
   baseId: string,
   base: ProviderOverride,
   provider: string,
 ) {
+  if (PLUGIN_ACP_SOURCES.has(baseId)) return;
   if (!NATIVE_BASES.has(baseId))
     throw new Error(
-      `Paseo 0.13 chưa hỗ trợ profile kế thừa provider plugin ${provider}. Dùng provider ACP (vd. agy-acp) hoặc chọn provider này cho Scout/Preview.`,
+      `Paseo chưa hỗ trợ profile kế thừa provider plugin ${provider}. Chọn Claude, Codex, OpenCode, Pi, Antigravity hoặc provider ACP.`,
     );
   const driver = driverOf(baseId, base);
   if (!ENFORCED_DRIVERS.has(driver))
     throw new Error(
-      `Overmind chưa có adapter đảm bảo giới hạn S-L-P cho ${driver}. Chọn Claude, Codex, OpenCode, Pi hoặc agy-acp.`,
+      `Overmind chưa có adapter đảm bảo giới hạn S-L-P cho ${driver}. Chọn Claude, Codex, OpenCode, Pi, Antigravity hoặc agy-acp.`,
     );
-  // AGY limits are a web-tool hook only; it has no read-only mode or sub-agent switch.
+  // Legacy agy-acp rejects non-empty mcpServers and only enforces Peer hooks.
   if (driver === "agy" && role !== "peer") throw new Error("agy-acp chỉ dùng được cho Peer.");
 }
 
@@ -156,6 +169,7 @@ export async function profileStatuses(
 export async function publishProfiles(
   paseo: PaseoApi,
   values: OvermindSettings,
+  options: { homeDirectory?: string } = {},
 ): Promise<ProfileStatus[]> {
   const { config } = await paseo.config.get();
   const updates: Record<string, ProviderOverride> = {};
@@ -186,8 +200,11 @@ export async function publishProfiles(
           throw new Error("Chọn provider gốc, không chọn lại profile Overmind.");
         const base = ProviderOverrideSchema.parse(config.providers[binding.provider] ?? {});
         const baseId = base.extends ?? binding.provider;
-        assertNativeBase(role, baseId, base, binding.provider);
-        const enforced = enforcedOverrides(role, baseId, base);
+        assertSupportedSource(role, baseId, base, binding.provider);
+        const pluginAcp = PLUGIN_ACP_SOURCES.has(baseId);
+        if (baseId === "antigravity")
+          await writeAgyRoleAgent(options.homeDirectory ?? homedir(), role);
+        const enforced = pluginAcp ? {} : enforcedOverrides(role, baseId, base);
         const catalog = await paseo.providers.listModels(binding.provider);
         if (catalog.error) throw new Error(catalog.error);
         const model = catalog.models?.find(
@@ -203,7 +220,9 @@ export async function publishProfiles(
         updates[profile.id] = {
           ...base,
           ...enforced,
-          extends: baseId,
+          // Plugin-backed ACP seats (antigravity) omit `extends` so Paseo activates
+          // Overmind's registered `runAcpProvider` with full MCP forwarding and modes.
+          ...(pluginAcp ? { extends: undefined } : { extends: baseId }),
           enabled: true,
           paseoTools: SEAT_PASEO_TOOLS,
           label: profile.label,
@@ -229,6 +248,7 @@ export async function publishProfiles(
           ],
           additionalModels: [],
         };
+        if (pluginAcp) delete updates[profile.id]!.extends;
         return profileResult(slot, "ready");
       } catch (error) {
         return profileResult(slot, "error", error instanceof Error ? error.message : String(error));
@@ -237,10 +257,10 @@ export async function publishProfiles(
   );
   if (Object.keys(updates).length) {
     try {
-      // A profile switching source drops the old source's overrides before it is rewritten.
+      // A profile switching source drops the old source's overrides (including stale extends) before it is rewritten.
       const removeProviders = Object.keys(updates).filter(
         (id) =>
-          updates[id]!.extends &&
+          updates[id]!.enabled !== false &&
           hasStaleOverrides(ProviderOverrideSchema.parse(config.providers[id] ?? {}), updates[id]!),
       );
       if (removeProviders.length) await paseo.config.patch({ removeProviders });
@@ -270,8 +290,11 @@ export async function publishProfiles(
 }
 
 export async function resolveDriver(paseo: PaseoApi, provider: string): Promise<string> {
+  if (PLUGIN_ACP_SOURCES.has(provider)) return provider;
   const { config } = await paseo.config.get();
   const entry = ProviderOverrideSchema.parse(config.providers[provider] ?? {});
+  const source = entry.env?.OVERMIND_SOURCE_PROVIDER;
+  if (source && PLUGIN_ACP_SOURCES.has(source)) return source;
   return entry.extends ? driverOf(entry.extends, entry) : (provider.split("/", 1)[0] ?? provider);
 }
 

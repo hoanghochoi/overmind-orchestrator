@@ -25,7 +25,12 @@ export const GREAT_NAMES = [
 ] as const;
 
 export const NAME_LABEL = "overmind.name";
-const ROLE_TITLES: Record<Role, string> = { supervisor: "Supervisor", lead: "Lead", peer: "Peer" };
+const ROLE_TITLES: Record<Role, string> = {
+  supervisor: "Supervisor",
+  lead: "Lead",
+  peer: "Peer",
+  watcher: "Watcher",
+};
 
 /** A random name, preferring one no live agent carries; repeats only once the pool is used up. */
 export function pickName(taken: ReadonlySet<string>, random = Math.random): string {

@@ -4,10 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import type { PaseoApi } from "@getpaseo/client";
-import type {
-  PluginHookAgent,
-  PluginServerContext,
-} from "@getpaseo/plugin/server";
+import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import type { ProviderOverride } from "@getpaseo/protocol/provider-config";
 import { overmindSettings, profileBinding } from "../shared/settings.js";
 import { roleForProvider } from "../shared/providers.js";
@@ -24,6 +21,7 @@ import {
   DetectionMonitor,
   detectOutput,
   detectUnverifiedClaim,
+  detectBlockedHandback,
   latestExchange,
   matchRules,
 } from "../server/detection.js";
@@ -56,10 +54,7 @@ vi.mock("../server/embedding.js", () => ({
 function profileApi(providers: Record<string, unknown> = {}) {
   let config = { providers };
   const patch = vi.fn(
-    async (input: {
-      providers?: Record<string, object>;
-      removeProviders?: string[];
-    }) => {
+    async (input: { providers?: Record<string, object>; removeProviders?: string[] }) => {
       const next: Record<string, unknown> = { ...config.providers };
       for (const id of input.removeProviders ?? []) delete next[id];
       // Paseo merges a provider patch: keys it omits keep their old value.
@@ -67,7 +62,7 @@ function profileApi(providers: Record<string, unknown> = {}) {
         next[id] = { ...(next[id] as object), ...entry };
       config = { providers: next };
       return { config };
-    }
+    },
   );
   const api = {
     config: { get: async () => ({ config }), patch },
@@ -104,9 +99,7 @@ describe("Overmind control backend", () => {
       expect(await imageDataUri(png)).toBe(expected);
       expect(await imageDataUri(pathToFileURL(png).href)).toBe(expected);
       await writeFile(path.join(root, "secret.txt"), "token");
-      await expect(imageDataUri(path.join(root, "secret.txt"))).rejects.toThrow(
-        "png, jpg"
-      );
+      await expect(imageDataUri(path.join(root, "secret.txt"))).rejects.toThrow("png, jpg");
       await expect(imageDataUri("concept.png")).rejects.toThrow("tuyệt đối");
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -132,13 +125,9 @@ describe("Overmind control backend", () => {
         OVERMIND_ROLE: "supervisor",
         OVERMIND_PROFILE_OWNER: "paseo-plugin-overmind",
       },
-      models: [
-        { id: "chosen", thinkingOptions: [{ id: "high", isDefault: true }] },
-      ],
+      models: [{ id: "chosen", thinkingOptions: [{ id: "high", isDefault: true }] }],
     });
-    expect((await profileStatuses(fixture.api, values))[0].status).toBe(
-      "ready"
-    );
+    expect((await profileStatuses(fixture.api, values))[0].status).toBe("ready");
   });
 
   test("profiles keep the Supervisor read-only and Claude seats without native sub-agents", async () => {
@@ -153,23 +142,20 @@ describe("Overmind control backend", () => {
     const fixture = profileApi();
     await publishProfiles(fixture.api, values);
     const { providers } = fixture.getConfig() as {
-      providers: Record<
-        string,
-        { options?: object; disallowedTools?: string[] }
-      >;
+      providers: Record<string, { options?: object; disallowedTools?: string[] }>;
     };
     // Profile options outrank the permission mode Settings picks for the seat.
     expect(providers["overmind-supervisor"]!.options).toEqual({
       sandbox_mode: "read-only",
     });
-    expect(providers["overmind-lead"]!.disallowedTools).toEqual([
-      "Task",
-      "Agent",
-    ]);
+    expect(providers["overmind-lead"]!.disallowedTools).toEqual(["Task", "Agent"]);
     // Republishing the enforced profile is not mistaken for a leftover override.
-    expect(
-      (await publishProfiles(fixture.api, values)).map((entry) => entry.status)
-    ).toEqual(["ready", "ready", "unconfigured"]);
+    expect((await publishProfiles(fixture.api, values)).map((entry) => entry.status)).toEqual([
+      "ready",
+      "ready",
+      "unconfigured",
+      "unconfigured",
+    ]);
     // A profile published before enforcement is reported as needing registration.
     const stale = profileApi({
       "overmind-supervisor": {
@@ -177,22 +163,11 @@ describe("Overmind control backend", () => {
         options: undefined,
       },
     });
-    expect((await profileStatuses(stale.api, values))[0].status).toBe(
-      "missing"
-    );
+    expect((await profileStatuses(stale.api, values))[0].status).toBe("missing");
     expect(enforcedProviderOptions("supervisor", "claude", {})).toEqual({
-      disallowedTools: [
-        "Task",
-        "Agent",
-        "Edit",
-        "Write",
-        "NotebookEdit",
-        "Bash",
-      ],
+      disallowedTools: ["Task", "Agent", "Edit", "Write", "NotebookEdit", "Bash"],
     });
-    expect(
-      enforcedProviderOptions("peer", "codex", { web_search: "disabled" })
-    ).toEqual({
+    expect(enforcedProviderOptions("peer", "codex", { web_search: "disabled" })).toEqual({
       web_search: "disabled",
     });
   });
@@ -212,9 +187,7 @@ describe("Overmind control backend", () => {
     expect(fixture.patch).toHaveBeenCalledWith({
       removeProviders: ["overmind-lead"],
     });
-    const lead = fixture.getConfig().providers[
-      "overmind-lead"
-    ] as ProviderOverride;
+    const lead = fixture.getConfig().providers["overmind-lead"] as ProviderOverride;
     expect(lead).toMatchObject({
       extends: "codex",
       env: { OVERMIND_SOURCE_PROVIDER: "codex" },
@@ -246,6 +219,7 @@ describe("Overmind control backend", () => {
       "overmind-supervisor",
       "overmind-lead",
       "overmind-peer",
+      "overmind-watcher",
     ]);
     expect(fixture.getConfig().providers["overmind-peer-old"]).toMatchObject({
       enabled: false,
@@ -253,9 +227,9 @@ describe("Overmind control backend", () => {
     // A live seat created from an old kind profile is still a Peer.
     expect(roleForProvider("overmind-peer-old")).toBe("peer");
     expect(profileBinding(values, "overmind-peer-old")).toBeNull();
-    expect(
-      (await seatProfiles(fixture.api, values)).map((entry) => entry.provider)
-    ).toEqual(["overmind-peer"]);
+    expect((await seatProfiles(fixture.api, values)).map((entry) => entry.provider)).toEqual([
+      "overmind-peer",
+    ]);
   });
 
   test("an agy-acp ACP provider backs a Peer but no other role", async () => {
@@ -284,13 +258,101 @@ describe("Overmind control backend", () => {
     expect(await resolveDriver(fixture.api, "codex")).toBe("codex");
   });
 
-  test("preserves foreign profiles and rejects plugin inheritance before writing config", async () => {
+  test("publishes native Antigravity seats without extends and drops stale extends on switch", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "overmind-agy-pub-"));
+    try {
+      const fixture = profileApi();
+      const codexValues = overmindSettings.schema.parse({
+        supervisor: { provider: "codex", model: "chosen", thinkingOptionId: "high" },
+      });
+      await publishProfiles(fixture.api, codexValues, { homeDirectory: home });
+      expect((fixture.getConfig().providers["overmind-supervisor"] as ProviderOverride).extends).toBe(
+        "codex",
+      );
+
+      const agyValues = overmindSettings.schema.parse({
+        supervisor: { provider: "antigravity", model: "chosen", thinkingOptionId: "high" },
+        lead: { provider: "antigravity", model: "chosen", thinkingOptionId: "high" },
+        peer: { provider: "antigravity", model: "chosen", thinkingOptionId: "high" },
+        watcher: { provider: "antigravity", model: "chosen", thinkingOptionId: "high" },
+      });
+      const result = await publishProfiles(fixture.api, agyValues, { homeDirectory: home });
+      expect(result.map((entry) => entry.status)).toEqual(["ready", "ready", "ready", "ready"]);
+      expect(fixture.patch).toHaveBeenCalledWith({
+        removeProviders: ["overmind-supervisor"],
+      });
+      for (const id of [
+        "overmind-supervisor",
+        "overmind-lead",
+        "overmind-peer",
+        "overmind-watcher",
+      ]) {
+        const entry = fixture.getConfig().providers[id] as ProviderOverride;
+        expect(entry.extends).toBeUndefined();
+        expect(entry.enabled).toBe(true);
+        expect(entry.paseoTools).toEqual({ enabled: false });
+        expect(entry.env?.OVERMIND_SOURCE_PROVIDER).toBe("antigravity");
+        expect(await resolveDriver(fixture.api, id)).toBe("antigravity");
+      }
+      expect((await profileStatuses(fixture.api, agyValues)).map((e) => e.status)).toEqual([
+        "ready",
+        "ready",
+        "ready",
+        "ready",
+      ]);
+
+      // Switching back from antigravity to claude cleanly removes the old override and sets extends.
+      const backToClaude = overmindSettings.schema.parse({
+        supervisor: { provider: "claude", model: "chosen", thinkingOptionId: "high" },
+      });
+      const switched = await publishProfiles(fixture.api, backToClaude, { homeDirectory: home });
+      expect(switched[0]!.status).toBe("ready");
+      expect((fixture.getConfig().providers["overmind-supervisor"] as ProviderOverride).extends).toBe(
+        "claude",
+      );
+      expect(await resolveDriver(fixture.api, "overmind-supervisor")).toBe("claude");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("registers Antigravity ACP fallback providers for every Overmind seat", () => {
+    const registered: Array<{ id: string; requiresConfiguration?: boolean; command?: readonly string[] }> = [];
+    const mockServer = {
+      registerProvider: (provider: { id: string; requiresConfiguration?: boolean; command?: readonly string[] }) => {
+        registered.push(provider);
+      },
+      registerSettings: () => ({
+        read: async () => ({ status: "ready", values: overmindSettings.schema.parse({}), revision: "1" }),
+        subscribe: () => () => undefined,
+      }),
+      handle: () => undefined,
+      before: () => () => undefined,
+      on: () => () => undefined,
+    } as unknown as PluginServerContext;
+    const cleanup = createContribution({ stateDirectory: path.join(tmpdir(), "overmind-reg-test") })(
+      mockServer,
+    );
+    expect(registered.map((p) => p.id)).toEqual([
+      "overmind-supervisor",
+      "overmind-lead",
+      "overmind-peer",
+      "overmind-watcher",
+    ]);
+    for (const provider of registered) {
+      expect(provider.requiresConfiguration).toBe(true);
+      expect(provider.command).toEqual(["agy", "acp", "--agent", provider.id]);
+    }
+    if (typeof cleanup === "function") void cleanup();
+  });
+
+  test("preserves foreign profiles and rejects unsupported plugin inheritance before writing config", async () => {
     const foreign = profileApi({
       "overmind-supervisor": { label: "My provider" },
     });
     const values = overmindSettings.schema.parse({
       supervisor: { provider: "codex", model: "chosen" },
-      lead: { provider: "antigravity", model: "chosen" },
+      lead: { provider: "muse", model: "chosen" },
     });
     const result = await publishProfiles(foreign.api, values);
     expect(result[0]).toMatchObject({
@@ -307,9 +369,7 @@ describe("Overmind control backend", () => {
   test("only accepts explicit Overmind markers or profile IDs", () => {
     expect(isOvermindAgent({}, "overmind-supervisor")).toBe(true);
     expect(isOvermindAgent({}, "codex")).toBe(false);
-    expect(
-      isOvermindAgent({ "overmind.enabled": "false" }, "overmind-peer")
-    ).toBe(false);
+    expect(isOvermindAgent({ "overmind.enabled": "false" }, "overmind-peer")).toBe(false);
   });
 
   test("uses custom regexes and real semantic encoder results after regex fallback", async () => {
@@ -321,22 +381,18 @@ describe("Overmind control backend", () => {
         threshold: 0.9,
       },
     });
-    expect(await detectOutput(values, "This needs human review")).toMatchObject(
-      {
-        tier: "hybrid",
-        patterns: ["custom-1"],
-        matched: "This needs human review",
-        confirmed: true,
-      }
-    );
+    expect(await detectOutput(values, "This needs human review")).toMatchObject({
+      tier: "hybrid",
+      patterns: ["custom-1"],
+      matched: "This needs human review",
+      confirmed: true,
+    });
     expect(await detectOutput(values, "Unresolved blocker")).toMatchObject({
       tier: "semantic",
       score: 1,
     });
     expect(await detectOutput(values, "")).toBeNull();
-    expect(() =>
-      overmindSettings.schema.parse({ detection: { extraPatterns: ["("] } })
-    ).toThrow();
+    expect(() => overmindSettings.schema.parse({ detection: { extraPatterns: ["("] } })).toThrow();
   });
 
   test("takes the latest user exchange and never appends alerts for ordinary agents", async () => {
@@ -346,7 +402,7 @@ describe("Overmind control backend", () => {
         { type: "assistant_message", text: "old answer" },
         { type: "user_message", text: "latest" },
         { type: "assistant_message", text: "but blocked" },
-      ])
+      ]),
     ).toEqual({ objective: "latest", output: "but blocked", verified: false });
     const append = vi.fn();
     const refetch = vi.fn();
@@ -372,7 +428,7 @@ describe("Overmind control backend", () => {
       "turn",
       { kind: "completed" },
       api,
-      overmindSettings.schema.parse({})
+      overmindSettings.schema.parse({}),
     );
     expect(refetch).not.toHaveBeenCalled();
     expect(append).not.toHaveBeenCalled();
@@ -380,9 +436,7 @@ describe("Overmind control backend", () => {
   });
 
   test("ignores a bare 'but', logs rejected candidates and skips the Supervisor", async () => {
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "overmind-detections-")
-    );
+    const directory = await mkdtemp(path.join(tmpdir(), "overmind-detections-"));
     const log = new DetectionLog(path.join(directory, "detections.jsonl"));
     const values = overmindSettings.schema.parse({});
     try {
@@ -449,7 +503,7 @@ describe("Overmind control backend", () => {
         "t2",
         { kind: "completed" },
         api,
-        values
+        values,
       );
       expect(refetch).toHaveBeenCalledOnce();
       monitor.dispose();
@@ -461,10 +515,7 @@ describe("Overmind control backend", () => {
   test("flags a completion claim from a turn that ran no check", () => {
     const values = overmindSettings.schema.parse({});
     const exchange = (items: unknown[]) =>
-      latestExchange([
-        { type: "user_message", text: "fix login" },
-        ...items,
-      ] as never);
+      latestExchange([{ type: "user_message", text: "fix login" }, ...items] as never);
     const claim = {
       type: "assistant_message",
       text: "The login bug is fixed now.",
@@ -481,10 +532,27 @@ describe("Overmind control backend", () => {
     };
     expect(detectUnverifiedClaim(values, exchange([check, claim]))).toBeNull();
     expect(
-      detectUnverifiedClaim(
-        values,
-        exchange([{ type: "assistant_message", text: "Looking." }])
-      )
+      detectUnverifiedClaim(values, exchange([{ type: "assistant_message", text: "Looking." }])),
+    ).toBeNull();
+  });
+
+  test("only a final blocked handback counts, not resolved commentary or an earlier turn", () => {
+    const items = [
+      { type: "user_message" as const, text: "fix the contract" },
+      { type: "assistant_message" as const, text: "BLOCKED: contract mismatch" },
+    ];
+    expect(detectBlockedHandback(items)).toMatchObject({ patterns: ["blocked-handback"] });
+    expect(
+      detectBlockedHandback([
+        ...items,
+        { type: "assistant_message", text: "PASS: regression verified" },
+      ]),
+    ).toBeNull();
+    expect(
+      detectBlockedHandback([
+        ...items,
+        { type: "user_message", text: "check the revised contract" },
+      ]),
     ).toBeNull();
   });
 
@@ -493,10 +561,7 @@ describe("Overmind control backend", () => {
     const seats = new SeatStore(path.join(directory, "seats.json"));
     const repetition = new RepetitionTracker(seats);
     const sent: { to: string; text: string }[] = [];
-    const agents: Record<
-      string,
-      { provider: string; labels: Record<string, string> }
-    > = {
+    const agents: Record<string, { provider: string; labels: Record<string, string> }> = {
       peer: {
         provider: "overmind-peer",
         labels: { "paseo.parent-agent-id": "lead" },
@@ -558,36 +623,20 @@ describe("Overmind control backend", () => {
     });
     try {
       for (const turnId of ["t1", "t2"])
-        await monitor.onTurnEnded(
-          peer,
-          turnId,
-          { kind: "completed" },
-          api,
-          values
-        );
-      expect(
-        sent.some((entry) => entry.text.includes("OVERMIND REPETITION"))
-      ).toBe(false);
+        await monitor.onTurnEnded(peer, turnId, { kind: "completed" }, api, values);
+      expect(sent.some((entry) => entry.text.includes("OVERMIND REPETITION"))).toBe(false);
       await monitor.onTurnEnded(peer, "t3", { kind: "completed" }, api, values);
-      const toLead = sent.find(
-        (entry) => entry.to === "lead" && entry.text.includes("ĐỔI HƯỚNG")
-      );
+      const toLead = sent.find((entry) => entry.to === "lead" && entry.text.includes("ĐỔI HƯỚNG"));
       expect(toLead?.text).toContain("Repeated local patches");
       expect(toLead?.text).toContain("newApproach");
-      expect(
-        sent.some(
-          (entry) => entry.to === "sup" && entry.text.includes("THEO DÕI")
-        )
-      ).toBe(true);
-      expect((await seats.get("peer"))["overmind.repeat.escalated"]).toBe(
-        "repeated-local-patch"
+      expect(sent.some((entry) => entry.to === "sup" && entry.text.includes("THEO DÕI"))).toBe(
+        true,
       );
+      expect((await seats.get("peer"))["overmind.repeat.escalated"]).toBe("repeated-local-patch");
       // The open escalation is not repeated on the next stalled turn.
       sent.length = 0;
       await monitor.onTurnEnded(peer, "t4", { kind: "completed" }, api, values);
-      expect(
-        sent.some((entry) => entry.text.includes("OVERMIND REPETITION"))
-      ).toBe(false);
+      expect(sent.some((entry) => entry.text.includes("OVERMIND REPETITION"))).toBe(false);
       monitor.dispose();
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -605,18 +654,13 @@ describe("Overmind control backend", () => {
       await repetition.observe("lead", "t3", new Map());
       // A turn without the anti-pattern is progress: nothing is tracked any more.
       expect(await seats.get("lead")).toEqual({});
-      for (const turnId of ["t4", "t5"])
-        await repetition.observe("lead", turnId, stalled);
+      for (const turnId of ["t4", "t5"]) await repetition.observe("lead", turnId, stalled);
       const [escalation] = await repetition.observe("lead", "t6", stalled);
       expect(escalation).toMatchObject({
         antiPattern: "loss-of-momentum",
         count: 3,
       });
-      expect(escalation!.evidence.map((entry) => entry.turnId)).toEqual([
-        "t4",
-        "t5",
-        "t6",
-      ]);
+      expect(escalation!.evidence.map((entry) => entry.turnId)).toEqual(["t4", "t5", "t6"]);
       await repetition.redirect("lead");
       expect(await seats.get("lead")).toEqual({});
     } finally {
@@ -626,24 +670,22 @@ describe("Overmind control backend", () => {
 
   test("tests Typesafe with synthetic content and reports the resolved model", async () => {
     const bodies: unknown[] = [];
-    const fetcher = vi.fn(
-      async (url: string | URL | Request, init?: RequestInit) => {
-        if (String(url).endsWith("/models"))
-          return Response.json({ models: [{ name: "jev-latest" }] });
-        bodies.push(JSON.parse(String(init?.body)));
-        return Response.json({
-          model: "jev-concrete",
-          answers: {
-            hazard: {
-              type: "choice",
-              choice: "review",
-              confidence: 0.9,
-              probabilities: { normal: 0.05, review: 0.9, insufficient: 0.05 },
-            },
+    const fetcher = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/models"))
+        return Response.json({ models: [{ name: "jev-latest" }] });
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        model: "jev-concrete",
+        answers: {
+          hazard: {
+            type: "choice",
+            choice: "review",
+            confidence: 0.9,
+            probabilities: { normal: 0.05, review: 0.9, insufficient: 0.05 },
           },
-        });
-      }
-    ) as typeof fetch;
+        },
+      });
+    }) as typeof fetch;
     const values = overmindSettings.schema.parse({
       jev: { apiKey: "test-only" },
     });
@@ -661,15 +703,11 @@ describe("Overmind control backend", () => {
       await evaluateJev(
         { ...values.jev, minConfidence: 0.95 },
         { objective: "test", output: "test", signals: [] },
-        fetcher
-      )
+        fetcher,
+      ),
     ).toMatchObject({ verdict: "uncertain" });
     expect(
-      await evaluateJev(
-        values.jev,
-        { objective: "test", output: "test", signals: [] },
-        fetcher
-      )
+      await evaluateJev(values.jev, { objective: "test", output: "test", signals: [] }, fetcher),
     ).toMatchObject({ verdict: "review" });
   });
 
@@ -715,7 +753,7 @@ describe("Overmind control backend", () => {
           tier: "hybrid",
           jev: null,
         }),
-      })
+      }),
     );
     expect(monitor.status()).toMatchObject({
       lastError: null,
@@ -752,12 +790,7 @@ describe("Overmind control backend", () => {
       title: "Peer",
     };
     const monitor = new DetectionMonitor();
-    await monitor.onTurnStarted(
-      agent,
-      "turn-1",
-      api,
-      overmindSettings.schema.parse({})
-    );
+    await monitor.onTurnStarted(agent, "turn-1", api, overmindSettings.schema.parse({}));
     emit?.({
       event: {
         type: "timeline",
@@ -840,9 +873,7 @@ describe("Overmind control backend", () => {
             },
           ],
         })),
-        ref: vi.fn((agent: string) =>
-          agent === "lead" ? sourceRef : supervisorRef
-        ),
+        ref: vi.fn((agent: string) => (agent === "lead" ? sourceRef : supervisorRef)),
       },
     } as unknown as PaseoApi;
     const source: PluginHookAgent = {
@@ -864,13 +895,7 @@ describe("Overmind control backend", () => {
     const monitor = new DetectionMonitor();
     const values = overmindSettings.schema.parse({});
 
-    await monitor.onTurnEnded(
-      source,
-      "lead-turn",
-      { kind: "completed" },
-      api,
-      values
-    );
+    await monitor.onTurnEnded(source, "lead-turn", { kind: "completed" }, api, values);
     expect(send).not.toHaveBeenCalled();
     expect(monitor.status().alerts[0]).toMatchObject({
       supervisorDelivery: { status: "queued", agentId: "supervisor" },
@@ -879,21 +904,12 @@ describe("Overmind control backend", () => {
 
     await monitor.onTurnStarted(supervisor, "supervisor-turn", api, values);
     supervisorStatus = "idle";
-    await monitor.onTurnEnded(
-      supervisor,
-      "supervisor-turn",
-      { kind: "completed" },
-      api,
-      values
-    );
+    await monitor.onTurnEnded(supervisor, "supervisor-turn", { kind: "completed" }, api, values);
 
     expect(send).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledWith(
-      expect.stringContaining("[OVERMIND ANOMALY]"),
-      {
-        sourceAgentId: "lead",
-      }
-    );
+    expect(send).toHaveBeenCalledWith(expect.stringContaining("[OVERMIND ANOMALY]"), {
+      sourceAgentId: "lead",
+    });
     expect(send.mock.calls[0]?.[1]).not.toHaveProperty("activeTurnBehavior");
     expect(monitor.status().alerts[0]).toMatchObject({
       supervisorDelivery: { status: "sent", agentId: "supervisor" },
@@ -902,88 +918,102 @@ describe("Overmind control backend", () => {
     monitor.dispose();
   });
 
-  test("delivers a confirmed Peer alert to both its Lead and ancestor Supervisor", async () => {
-    const append = vi.fn();
-    const recipients = new Map([
-      [
-        "peer",
+  test.each(["completed", "failed"] as const)(
+    "delivers a %s Peer alert to both its Lead and ancestor Supervisor",
+    async (outcome) => {
+      const append = vi.fn();
+      const recipients = new Map([
+        [
+          "peer",
+          {
+            id: "peer",
+            provider: "overmind-peer",
+            status: "idle",
+            labels: { "paseo.parent-agent-id": "lead" },
+            archivedAt: null,
+          },
+        ],
+        [
+          "lead",
+          {
+            id: "lead",
+            provider: "overmind-lead",
+            status: "idle",
+            labels: { "paseo.parent-agent-id": "sup" },
+            archivedAt: null,
+          },
+        ],
+        [
+          "sup",
+          {
+            id: "sup",
+            provider: "overmind-supervisor",
+            status: "idle",
+            labels: {},
+            archivedAt: null,
+          },
+        ],
+      ]);
+      const sends: string[] = [];
+      const messages: string[] = [];
+      const api = {
+        agents: {
+          ref: (id: string) => ({
+            refresh: async () => ({ agent: recipients.get(id) }),
+            send: async (text: string) => {
+              messages.push(text);
+              sends.push(id);
+            },
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  { item: { type: "user_message", text: "fix the blocker" } },
+                  {
+                    item: {
+                      type: "assistant_message",
+                      text: "I am blocked until the schema migration.",
+                    },
+                  },
+                ],
+              }),
+              append,
+            },
+          }),
+        },
+      } as unknown as PaseoApi;
+      const monitor = new DetectionMonitor();
+      const values = overmindSettings.schema.parse({
+        detection: { mode: "regex" },
+      });
+      await monitor.onTurnEnded(
         {
           id: "peer",
           provider: "overmind-peer",
-          status: "idle",
-          labels: { "paseo.parent-agent-id": "lead" },
-          archivedAt: null,
+          cwd: ".",
+          workspaceId: "ws",
+          parentAgentId: "lead",
+          title: "Peer",
         },
-      ],
-      [
-        "lead",
-        {
-          id: "lead",
-          provider: "overmind-lead",
-          status: "idle",
-          labels: { "paseo.parent-agent-id": "sup" },
-          archivedAt: null,
-        },
-      ],
-      [
-        "sup",
-        {
-          id: "sup",
-          provider: "overmind-supervisor",
-          status: "idle",
-          labels: {},
-          archivedAt: null,
-        },
-      ],
-    ]);
-    const sends: string[] = [];
-    const api = {
-      agents: {
-        ref: (id: string) => ({
-          refresh: async () => ({ agent: recipients.get(id) }),
-          send: async () => sends.push(id),
-          timeline: {
-            refetch: async () => ({
-              entries: [
-                { item: { type: "user_message", text: "fix the blocker" } },
-                {
-                  item: {
-                    type: "assistant_message",
-                    text: "I am blocked until the schema migration.",
-                  },
-                },
-              ],
-            }),
-            append,
-          },
-        }),
-      },
-    } as unknown as PaseoApi;
-    const monitor = new DetectionMonitor();
-    const values = overmindSettings.schema.parse({
-      detection: { mode: "regex" },
-    });
-    await monitor.onTurnEnded(
-      {
-        id: "peer",
-        provider: "overmind-peer",
-        cwd: ".",
-        workspaceId: "ws",
-        parentAgentId: "lead",
-        title: "Peer",
-      },
-      "peer-turn",
-      { kind: "completed" },
-      api,
-      values
-    );
-    expect(sends).toEqual(["lead", "sup"]);
-    expect(monitor.status().alerts[0]).toMatchObject({
-      supervisorDelivery: { status: "sent", agentId: "sup" },
-      supervisorNotified: true,
-    });
-    monitor.dispose();
-  });
+        "peer-turn",
+        outcome === "failed"
+          ? { kind: "failed", error: { message: "Provider unavailable" } }
+          : { kind: "completed" },
+        api,
+        values,
+      );
+      expect(sends).toEqual(["lead", "sup"]);
+      expect(
+        messages.every((message) =>
+          message.includes(outcome === "failed" ? "[OVERMIND OPERATIONAL]" : "[OVERMIND ANOMALY]"),
+        ),
+      ).toBe(true);
+      expect(monitor.status().alerts[0]).toMatchObject({
+        supervisorDelivery: { status: "sent", agentId: "sup" },
+        supervisorNotified: true,
+      });
+      monitor.dispose();
+    },
+  );
 
   test("surfaces failed credentials without echoing the key", async () => {
     const values = overmindSettings.schema.parse({
@@ -991,8 +1021,7 @@ describe("Overmind control backend", () => {
     });
     const result = await checkJev(
       values.jev,
-      (async () =>
-        new Response("Unauthorized", { status: 401 })) as typeof fetch
+      (async () => new Response("Unauthorized", { status: 401 })) as typeof fetch,
     );
     expect(result.ok).toBe(false);
     expect(result.message).toContain("HTTP 401");
@@ -1022,9 +1051,7 @@ describe("Overmind control backend", () => {
     const env = vi
       .spyOn(DriverRegistry.getAdapter("codex"), "buildSpawnEnv")
       .mockResolvedValue({ CODEX_HOME: "role-home" });
-    const stateDirectory = await mkdtemp(
-      path.join(tmpdir(), "overmind-state-")
-    );
+    const stateDirectory = await mkdtemp(path.join(tmpdir(), "overmind-state-"));
     const cleanup = createContribution({ stateDirectory })(server);
     try {
       const fixture = profileApi();
@@ -1032,12 +1059,10 @@ describe("Overmind control backend", () => {
         paseo: fixture.api,
         signal: new AbortController().signal,
       };
-      const create = before.mock.calls.find(
-        ([name]) => name === "agent.create"
-      )?.[1];
+      const create = before.mock.calls.find(([name]) => name === "agent.create")?.[1];
       const request = await create(
         { request: { config: { provider: "overmind-supervisor", cwd: "." } } },
-        context
+        context,
       );
       expect(request.config).toMatchObject({
         model: "chosen",
@@ -1070,14 +1095,12 @@ describe("Overmind control backend", () => {
       // Every preapproved server ships in the same request, as the daemon requires.
       for (const grant of request.config.toolPolicy.preapproved)
         expect(request.config.mcpServers).toHaveProperty(grant.server);
-      expect(
-        request.config.toolPolicy.preapproved.map((grant) => grant.tool)
-      ).not.toContain("contract_lock");
+      expect(request.config.toolPolicy.preapproved.map((grant) => grant.tool)).not.toContain(
+        "contract_lock",
+      );
       expect(request.env.OVERMIND_CAPABILITY_ID).toEqual(expect.any(String));
 
-      const open = before.mock.calls.find(
-        ([name]) => name === "agent.session_open"
-      )?.[1];
+      const open = before.mock.calls.find(([name]) => name === "agent.session_open")?.[1];
       const launch = await open(
         {
           request: {
@@ -1088,7 +1111,7 @@ describe("Overmind control backend", () => {
             reason: "create",
           },
         },
-        context
+        context,
       );
       expect(launch.env).toMatchObject({
         CODEX_HOME: "role-home",
@@ -1107,7 +1130,7 @@ describe("Overmind control backend", () => {
             mcpServers: {},
           },
         },
-        context
+        context,
       );
       expect(nativeLaunch.mcpServers.overmind_wake).toMatchObject({
         type: "http",
@@ -1139,15 +1162,12 @@ describe("Overmind control backend", () => {
             mcpServers: {},
           },
         },
-        context
+        context,
       );
       expect(leadLaunch.mcpServers).toEqual({});
 
       await expect(
-        create(
-          { request: { config: { provider: "overmind-lead", cwd: "." } } },
-          context
-        )
+        create({ request: { config: { provider: "overmind-lead", cwd: "." } } }, context),
       ).rejects.toThrow("OVERMIND_ROLE_DENIED");
     } finally {
       await cleanup();
@@ -1178,9 +1198,7 @@ describe("Overmind control backend", () => {
     const env = vi
       .spyOn(DriverRegistry.getAdapter("codex"), "buildSpawnEnv")
       .mockResolvedValue({ CODEX_HOME: "role-home" });
-    const stateDirectory = await mkdtemp(
-      path.join(tmpdir(), "overmind-state-")
-    );
+    const stateDirectory = await mkdtemp(path.join(tmpdir(), "overmind-state-"));
     const context = {
       paseo: profileApi().api,
       signal: new AbortController().signal,
@@ -1188,12 +1206,10 @@ describe("Overmind control backend", () => {
     try {
       const first = contribution();
       const cleanupFirst = createContribution({ stateDirectory })(first.server);
-      const create = first.before.mock.calls.find(
-        ([name]) => name === "agent.create"
-      )![1];
+      const create = first.before.mock.calls.find(([name]) => name === "agent.create")![1];
       const request = await create(
         { request: { config: { provider: "overmind-supervisor", cwd: "." } } },
-        context
+        context,
       );
       const url = request.config.mcpServers.overmind.url as string;
       expect((await fetch(url)).status).toBe(403);
@@ -1201,12 +1217,10 @@ describe("Overmind control backend", () => {
       await expect(fetch(url)).rejects.toThrow();
 
       const second = contribution();
-      const cleanupSecond = createContribution({ stateDirectory })(
-        second.server
-      );
+      const cleanupSecond = createContribution({ stateDirectory })(second.server);
       try {
         const readLabels = second.handle.mock.calls.find(
-          ([contract]) => contract.name === "seat.labels"
+          ([contract]) => contract.name === "seat.labels",
         )![1];
         await readLabels({ agentIds: ["supervisor"] }, context);
         await vi.waitUntil(() => listening(url));
@@ -1232,13 +1246,9 @@ describe("Overmind control backend", () => {
       on,
       handle,
     } as unknown as PluginServerContext;
-    const stateDirectory = await mkdtemp(
-      path.join(tmpdir(), "overmind-state-")
-    );
+    const stateDirectory = await mkdtemp(path.join(tmpdir(), "overmind-state-"));
     const cleanup = createContribution({ stateDirectory })(server);
-    const directory = await mkdtemp(
-      path.join(tmpdir(), "overmind-notebook-owner-")
-    );
+    const directory = await mkdtemp(path.join(tmpdir(), "overmind-notebook-owner-"));
     try {
       await new CausalNotebook(directory, stateDirectory).write(
         { provider: "overmind-supervisor", agentId: "supervisor" },
@@ -1251,7 +1261,7 @@ describe("Overmind control backend", () => {
           impact: "Progress blocked",
           recommendation: "Verify provider availability",
           protocol_candidate: false,
-        }
+        },
       );
       const paseo = {
         workspaces: {
@@ -1261,9 +1271,7 @@ describe("Overmind control backend", () => {
         },
         projects: {
           list: async () => ({
-            projects: [
-              { projectDisplayName: "Repo", projectRootPath: directory },
-            ],
+            projects: [{ projectDisplayName: "Repo", projectRootPath: directory }],
           }),
         },
         agents: {
@@ -1278,7 +1286,7 @@ describe("Overmind control backend", () => {
         },
       } as unknown as PaseoApi;
       const readHistory = handle.mock.calls.find(
-        ([contract]) => contract.name === "project.history"
+        ([contract]) => contract.name === "project.history",
       )![1];
       expect(await readHistory({}, { paseo })).toMatchObject({
         errors: [],
@@ -1311,9 +1319,7 @@ describe("Overmind control backend", () => {
         archivedAt: "2026-10-29T00:00:00.000Z",
         labels: { "paseo.parent-agent-id": "sup" },
       };
-      const archive = on.mock.calls.find(
-        ([event]) => event === "agent.archived"
-      )![1];
+      const archive = on.mock.calls.find(([event]) => event === "agent.archived")![1];
       const archiveHost = {
         ...paseo,
         agents: {
@@ -1322,7 +1328,7 @@ describe("Overmind control backend", () => {
       } as unknown as PaseoApi;
       await archive(
         { agent: { ...archivedLead, cwd: ".", parentAgentId: "sup" } },
-        { paseo: archiveHost }
+        { paseo: archiveHost },
       );
       const [project] = (await readHistory({}, { paseo })).projects;
       expect(project.tasks).toMatchObject([
@@ -1342,31 +1348,19 @@ describe("Overmind control backend", () => {
         parentAgentId: null,
         title: "Lead",
       };
-      const started = on.mock.calls.find(
-        ([event]) => event === "agent.turn_started"
-      )![1];
-      const ended = on.mock.calls.find(
-        ([event]) => event === "agent.turn_ended"
-      )![1];
-      const readSeats = handle.mock.calls.find(
-        ([contract]) => contract.name === "seat.labels"
-      )![1];
-      const seat = async () =>
-        (await readSeats({ agentIds: ["lead"] }, { paseo })).seats.lead;
+      const started = on.mock.calls.find(([event]) => event === "agent.turn_started")![1];
+      const ended = on.mock.calls.find(([event]) => event === "agent.turn_ended")![1];
+      const readSeats = handle.mock.calls.find(([contract]) => contract.name === "seat.labels")![1];
+      const seat = async () => (await readSeats({ agentIds: ["lead"] }, { paseo })).seats.lead;
       started({ agent, turnId: "t1" }, { paseo });
-      await vi.waitUntil(
-        async () => (await seat())?.["overmind.status"] === "THINKING"
-      );
+      await vi.waitUntil(async () => (await seat())?.["overmind.status"] === "THINKING");
       expect(await seat()).toEqual({
         "overmind.status": "THINKING",
         "overmind.task.status": "IN_PROGRESS",
         "overmind.turn.id": "t1",
         "overmind.turn.outcome": "running",
       });
-      await ended(
-        { agent, turnId: "t1", outcome: { kind: "completed" } },
-        { paseo }
-      );
+      await ended({ agent, turnId: "t1", outcome: { kind: "completed" } }, { paseo });
       expect(await seat()).toEqual({
         "overmind.status": "IDLE",
         "overmind.task.status": "READY_FOR_REVIEW",
@@ -1381,19 +1375,17 @@ describe("Overmind control backend", () => {
           turnId: "t2",
           outcome: { kind: "failed", error: { message: "Validation failed" } },
         },
-        { paseo }
+        { paseo },
       );
       expect(await seat()).toMatchObject({
         "overmind.turn.id": "t2",
         "overmind.turn.outcome": "failed",
-        "overmind.task.status": "IN_PROGRESS",
+        "overmind.task.status": "BLOCKED",
       });
 
       // A turn that ends while the plugin is reloading leaves the seat THINKING.
       started({ agent, turnId: "t3" }, { paseo });
-      await vi.waitUntil(
-        async () => (await seat())?.["overmind.turn.id"] === "t3"
-      );
+      await vi.waitUntil(async () => (await seat())?.["overmind.turn.id"] === "t3");
       const handleAfterReload = vi.fn();
       const reloaded = createContribution({ stateDirectory })({
         ...server,
@@ -1429,14 +1421,11 @@ describe("Overmind control backend", () => {
         },
       } as unknown as PaseoApi;
       const readAfterReload = handleAfterReload.mock.calls.find(
-        ([contract]) => contract.name === "seat.labels"
+        ([contract]) => contract.name === "seat.labels",
       )![1];
       const reloadedSeat = async () =>
-        (await readAfterReload({ agentIds: ["lead"] }, { paseo: host })).seats
-          .lead;
-      await vi.waitUntil(
-        async () => (await reloadedSeat())?.["overmind.status"] === "IDLE"
-      );
+        (await readAfterReload({ agentIds: ["lead"] }, { paseo: host })).seats.lead;
+      await vi.waitUntil(async () => (await reloadedSeat())?.["overmind.status"] === "IDLE");
       expect(await reloadedSeat()).toMatchObject({
         "overmind.task.status": "READY_FOR_REVIEW",
         "overmind.turn.id": "t3",

@@ -105,7 +105,8 @@ export class Relay {
 
   constructor(
     private readonly seats?: SeatStore,
-    private readonly statePath?: string
+    private readonly statePath?: string,
+    private readonly onPanelSettled?: (parentId: string, paseo: PaseoApi) => Promise<void>,
   ) {
     if (statePath) this.restore(statePath);
   }
@@ -435,6 +436,8 @@ export class Relay {
           provider: agent.provider,
           cwd: agent.cwd,
           title: agent.title,
+          background: false,
+          metadata: {},
         },
         { kind: "completed" }
       );
@@ -497,6 +500,7 @@ export class Relay {
       text: lines.join("\n\n"),
       sourceAgentId: panel.members.at(-1)!.id,
     });
+    await this.onPanelSettled?.(panel.parentId, paseo).catch(() => undefined);
   }
 
   private async flush(paseo: PaseoApi, recipientId: string): Promise<void> {

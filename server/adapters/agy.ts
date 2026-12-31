@@ -3,7 +3,7 @@ import { GenericCliAdapter, type GenericCliAdapterOptions } from "./generic.js";
 /** Role home for the Antigravity (agy) CLI. */
 export class AgyCliAdapter extends GenericCliAdapter {
   constructor(options: GenericCliAdapterOptions = {}) {
-    super({ ...options, driverName: "agy" });
+    super({ driverName: "agy", ...options });
   }
 }
 

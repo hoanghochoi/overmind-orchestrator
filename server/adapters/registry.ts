@@ -21,6 +21,7 @@ export class DriverRegistry {
     this.register("opencode", new OpenCodeCliAdapter());
     this.register("pi", new PiCliAdapter());
     this.register("agy", new AgyCliAdapter());
+    this.register("antigravity", new AgyCliAdapter({ driverName: "antigravity" }));
     this.register("generic", this.genericAdapter);
   }
 

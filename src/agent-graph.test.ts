@@ -1,5 +1,33 @@
 import { describe, expect, test } from "vitest";
 import { buildAgentForest, isOvermindAgent } from "../client/agent-graph.js";
+import { isBlockedReport, taskStatus } from "../shared/tasks.js";
+
+test("blocked handbacks and runtime errors stay separate from pending acceptance", () => {
+  expect(isBlockedReport("## BLOCKED — missing contract")).toBe(true);
+  expect(isBlockedReport("Package-only attempt `42` đã fail: query 400")).toBe(true);
+  expect(isBlockedReport("PASS: fixed the earlier BLOCKED condition")).toBe(false);
+  expect(
+    isBlockedReport("PASS: regression checked\n## BLOCKED earlier\nResolved by the new contract."),
+  ).toBe(false);
+  expect(taskStatus({ status: "error", labels: {} })).toBe("BLOCKED");
+  const labels = {
+    "overmind.turn.id": "t1",
+    "overmind.turn.outcome": "completed",
+    "overmind.task.status": "BLOCKED",
+  };
+  expect(taskStatus({ status: "idle", labels })).toBe("BLOCKED");
+  expect(
+    taskStatus({
+      status: "idle",
+      labels: {
+        ...labels,
+        "overmind.review.turn_id": "t1",
+        "overmind.review.decision": "accepted",
+        "overmind.review.evidence": "all agreed criteria verified",
+      },
+    }),
+  ).toBe("DONE");
+});
 
 describe("Overmind graph", () => {
   test("accepts Overmind markers, rejects explicit opt-out and arbitrary roles", () => {

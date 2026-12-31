@@ -14,10 +14,10 @@ import {
 import { roleForProvider } from "../shared/providers.js";
 import { overmindSettings, type OvermindSettings, type RoleBinding } from "../shared/settings.js";
 
-export const PROVIDER_SLOTS = ["supervisor", "lead", "peer", "scout", "preview"] as const;
+export const PROVIDER_SLOTS = ["supervisor", "lead", "peer", "watcher", "scout", "preview"] as const;
 export type ProviderSlot = (typeof PROVIDER_SLOTS)[number];
 /** Slots whose permission mode is applied when Overmind creates the seat. */
-export const SEAT_SLOTS = ["supervisor", "lead", "peer"] as const;
+export const SEAT_SLOTS = ["supervisor", "lead", "peer", "watcher"] as const;
 export type ModeSlot = (typeof SEAT_SLOTS)[number];
 export function slotValue(values: OvermindSettings, slot: ProviderSlot): RoleBinding {
   return values[slot];
@@ -80,7 +80,13 @@ interface Draft {
   ollamaModels: Result<string[]>;
   extraPatternsText: string;
   referencesText: string;
-  numbers: { threshold: string; minConfidence: string; probabilityThreshold: string };
+  numbers: {
+    threshold: string;
+    minConfidence: string;
+    probabilityThreshold: string;
+    turnBatchSize: string;
+    staleMinutes: string;
+  };
 }
 type SetupState =
   | { status: "loading" }
@@ -276,6 +282,8 @@ export function openSetupForm(deps: SetupDependencies) {
           threshold: String(values.detection.threshold),
           minConfidence: String(values.jev.minConfidence),
           probabilityThreshold: String(values.jev.probabilityThreshold),
+          turnBatchSize: String(values.detection.watcher.turnBatchSize),
+          staleMinutes: String(values.detection.watcher.staleMinutes),
         },
       });
       await Promise.all([
@@ -295,9 +303,17 @@ export function openSetupForm(deps: SetupDependencies) {
   function validatedValues() {
     if (state.status !== "ready") throw new Error("Cấu hình chưa sẵn sàng.");
     const { numbers, values } = state;
-    for (const [key, text] of Object.entries(numbers))
+    for (const key of ["threshold", "minConfidence", "probabilityThreshold"] as const) {
+      const text = numbers[key];
       if (!text.trim() || !Number.isFinite(Number(text)) || Number(text) < 0 || Number(text) > 1)
         throw new Error(`${key}: nhập số từ 0 đến 1.`);
+    }
+    const turnBatchSize = Number(numbers.turnBatchSize);
+    if (!Number.isInteger(turnBatchSize) || turnBatchSize < 1 || turnBatchSize > 20)
+      throw new Error("turnBatchSize: nhập số nguyên từ 1 đến 20.");
+    const staleMinutes = Number(numbers.staleMinutes);
+    if (!Number.isInteger(staleMinutes) || staleMinutes < 1 || staleMinutes > 120)
+      throw new Error("staleMinutes: nhập số nguyên từ 1 đến 120.");
     return overmindSettings.schema.parse({
       ...values,
       jev: {
@@ -310,6 +326,7 @@ export function openSetupForm(deps: SetupDependencies) {
         extraPatterns: lines(state.extraPatternsText),
         references: lines(state.referencesText),
         threshold: Number(numbers.threshold),
+        watcher: { turnBatchSize, staleMinutes },
       },
     });
   }

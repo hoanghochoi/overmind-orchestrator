@@ -1,5 +1,5 @@
-/** Roles understood by the Overmind SLP topology. */
-export type DriverRole = "supervisor" | "lead" | "peer";
+/** Roles understood by the Overmind topology (Supervisor, Lead, Peer, Watcher). */
+export type DriverRole = "supervisor" | "lead" | "peer" | "watcher";
 /** Backwards-compatible shorthand for callers that model the role separately. */
 export type Role = DriverRole;
 

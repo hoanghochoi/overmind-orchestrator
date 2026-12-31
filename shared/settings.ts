@@ -22,6 +22,7 @@ export const overmindSettings = defineSettings({
     supervisor: roleSettings,
     lead: roleSettings,
     peer: roleSettings,
+    watcher: roleSettings,
     scout: roleSettings,
     preview: roleSettings,
     jev: z
@@ -35,8 +36,14 @@ export const overmindSettings = defineSettings({
       .prefault({}),
     detection: z
       .object({
-        mode: z.enum(["off", "regex", "hybrid", "semantic"]).default("hybrid"),
+        mode: z.enum(["watcher", "off", "regex", "hybrid", "semantic"]).default("hybrid"),
         includeDefaults: z.boolean().default(true),
+        watcher: z
+          .object({
+            turnBatchSize: z.number().int().min(1).max(20).default(3),
+            staleMinutes: z.number().int().min(1).max(120).default(15),
+          })
+          .prefault({}),
         extraPatterns: z
           .array(z.string().min(1).max(256))
           .max(32)
@@ -69,7 +76,10 @@ export const overmindSettings = defineSettings({
 });
 
 export type OvermindSettings = z.output<typeof overmindSettings.schema>;
-export type OvermindSeat = keyof Pick<OvermindSettings, "supervisor" | "lead" | "peer">;
+export type OvermindSeat = keyof Pick<
+  OvermindSettings,
+  "supervisor" | "lead" | "peer" | "watcher"
+>;
 export type OvermindProviderSlot = keyof Pick<OvermindSettings, "scout" | "preview">;
 export type RoleBinding = OvermindSettings["peer"];
 
